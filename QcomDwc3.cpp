@@ -28,6 +28,8 @@
 extern "C" {
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 int armcpu_spi_mask(uint32_t, bool);
+struct fuxi_icc_path *fuxi_icc_get(const char *client, uint16_t src, uint16_t dst, uint32_t tag) __attribute__((weak_import));
+int fuxi_icc_set_bw(struct fuxi_icc_path *path, uint32_t avg_kbps, uint32_t peak_kbps) __attribute__((weak_import));
 bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);
 vm_offset_t phystokv(uint64_t pa);
 boolean_t pmap_valid_address(uint64_t pa);
@@ -90,8 +92,23 @@ bool waitBits(volatile uint32_t *reg, uint32_t mask, uint32_t value, unsigned ms
     }
     return (*reg & mask) == value;
 }
+// The controller's bandwidth through the board's interconnect framework (UniXNU-fuxi FuxiIcc.h; node ids of qcom,kalama.h): the paths
+// usb-ddr, usb-ipa and ddr-usb of ssusb@a600000 with the BUS_VOTE_NOMINAL row of dwc3-msm-core.c bus_vote_values. False where the
+// board has no framework.
+bool voteBandwidth() {
+    static constexpr struct {char name[8]; uint16_t src, dst; uint32_t avg, peak;} kPaths[] = {
+        {"usb-ddr", 52, 512, 1000000, 1250000}, {"usb-ipa", 52, 530, 0, 2400}, {"ddr-usb", 2, 550, 0, 40000}};
+    static struct fuxi_icc_path *paths[sizeof kPaths / sizeof kPaths[0]];
+    if (!&fuxi_icc_get || !&fuxi_icc_set_bw) return false;
+    for (unsigned i = 0; i < sizeof kPaths / sizeof kPaths[0]; ++i) {
+        if (!paths[i]) paths[i] = fuxi_icc_get(kPaths[i].name, kPaths[i].src, kPaths[i].dst, 0);
+        if (!paths[i] || fuxi_icc_set_bw(paths[i], kPaths[i].avg, kPaths[i].peak)) return false;
+    }
+    return true;
+}
 // Rails of the eUSB2 PHY, its repeater and the QMP PHY, the reference clock and the path to memory (dwc3-qcom usb-ddr).
 bool powerRails() {
+    const bool framework = voteBandwidth();    // before the lock: the framework's transfers take it
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) return false;
     Region dbw = {}, rsc = {};
@@ -120,8 +137,11 @@ bool powerRails() {
         }
         QcomRpmhResource res;
         if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "xo.lvl", &res)) send(res.address, 3); else ok = false;
-        // SN2 carries qnm_aggre1_noc: vote = ceil(ceil(kBps * width / buswidth) * 1000 / unit), buswidth 16, 2500 MB/s peak.
-        if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "SN2", &res)) {
+        // Without the framework the vote goes to SN2, which carries qnm_aggre1_noc:
+        // vote = ceil(ceil(kBps * width / buswidth) * 1000 / unit), buswidth 16, 2500 MB/s peak.
+        if (framework) {
+            if (ok) native_usb_stats[9] = native_usb_stats[9] | 0x80000000u;
+        } else if (ok && !qcom_cmd_db_find(db, kCmdDbSize, "SN2", &res)) {
             uint32_t vote = 0x400;
             if (res.level_count >= 3 && (res.levels[0] | (uint32_t)res.levels[1] << 16) && res.levels[2]) {
                 const uint64_t unit = res.levels[0] | (uint32_t)res.levels[1] << 16;
