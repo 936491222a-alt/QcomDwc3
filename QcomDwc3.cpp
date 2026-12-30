@@ -854,8 +854,8 @@ class QcomDwc3Nub : public IOService {
             if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
             return;
         }
-        __atomic_fetch_add(&gIrqInFlight, 1u, __ATOMIC_ACQ_REL);
         __atomic_fetch_add(&self->inFlight, 1u, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&gIrqInFlight, 1u, __ATOMIC_ACQ_REL);
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
         native_usb_stats[11] = native_usb_stats[11] + 1;
         fn(tgt, rc, self, 0);

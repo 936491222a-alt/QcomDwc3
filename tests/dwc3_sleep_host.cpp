@@ -272,8 +272,8 @@ int main(void) {
                 self = ctx.active_nub;
                 if (self && self->enabled && self->target) {
                     t = self->target;
-                    __atomic_fetch_add(&ctx.global_in_flight, 1u, __ATOMIC_ACQ_REL);
                     __atomic_fetch_add(&self->in_flight, 1u, __ATOMIC_ACQ_REL);
+                    __atomic_fetch_add(&ctx.global_in_flight, 1u, __ATOMIC_ACQ_REL);
                     ctx.isr_entered = true;
                 }
             }
@@ -322,8 +322,8 @@ int main(void) {
                 self = ctx.active_nub;
                 if (self && self->enabled && self->target) {
                     t = self->target;
-                    __atomic_fetch_add(&ctx.global_in_flight, 1u, __ATOMIC_ACQ_REL);
                     __atomic_fetch_add(&self->in_flight, 1u, __ATOMIC_ACQ_REL);
+                    __atomic_fetch_add(&ctx.global_in_flight, 1u, __ATOMIC_ACQ_REL);
                     ctx.isr_entered = true;
                 }
             }
