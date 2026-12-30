@@ -206,6 +206,39 @@ static inline void qcom_dwc3_sleep_mark_restore_failed(struct qcom_dwc3_sleep_st
     st->restore_fail_count++;
 }
 
+/* Bounded IRQ drain used by sleep quiesce (returns false if an in-flight ISR did not drain). */
+static inline bool qcom_dwc3_irq_drain_bounded(
+    volatile uint32_t *counter,
+    unsigned max_iters,
+    void (*delay_step)(void *ctx),
+    void *ctx)
+{
+    if (!counter) return true;
+    for (unsigned t = 0u; t < max_iters; ++t) {
+        if (__atomic_load_n(counter, __ATOMIC_ACQUIRE) == 0u) return true;
+        if (delay_step) delay_step(ctx);
+    }
+    return __atomic_load_n(counter, __ATOMIC_ACQUIRE) == 0u;
+}
+
+/* Unconditional IRQ drain used by unroute / unregisterInterrupt / free: spins briefly,
+ * then waits via sleep_step until *counter == 0 so callers never release target/refcon/nub
+ * while a primary() ISR callback is still in flight. */
+static inline void qcom_dwc3_irq_drain_unconditional(
+    volatile uint32_t *counter,
+    unsigned spin_iters,
+    void (*delay_step)(void *ctx),
+    void (*sleep_step)(void *ctx, volatile uint32_t *counter),
+    void *ctx)
+{
+    if (!counter) return;
+    if (qcom_dwc3_irq_drain_bounded(counter, spin_iters, delay_step, ctx)) return;
+    while (__atomic_load_n(counter, __ATOMIC_ACQUIRE) != 0u) {
+        if (sleep_step) sleep_step(ctx, counter);
+        else if (delay_step) delay_step(ctx);
+    }
+}
+
 /* Optional board PM entrypoints exported by QcomDwc3.cpp (sleepable thread context only). */
 int qcom_dwc3_sleep_quiesce(void);
 int qcom_dwc3_sleep_wake(void);

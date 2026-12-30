@@ -821,6 +821,20 @@ class QcomDwc3Nub : public IOService {
     OSObject *target = nullptr;
     void *refcon = nullptr;
     bool enabled = false;
+    volatile uint32_t inFlight = 0u;
+    static void irqDelayStep(void *) {
+        IODelay(10);
+    }
+    static void irqSleepStep(void *, volatile uint32_t *counter) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(10, kMillisecondScale, &deadline);
+        assert_wait_deadline((event_t)&gIrqInFlight, THREAD_UNINT, deadline);
+        if (__atomic_load_n(counter, __ATOMIC_ACQUIRE) == 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
     static void primary(void *) {
         IOSimpleLock *lk = __atomic_load_n(&gIrqLock, __ATOMIC_ACQUIRE);
         const IOInterruptState istate = lk ? IOSimpleLockLockDisableInterrupt(lk) : 0;
@@ -841,23 +855,23 @@ class QcomDwc3Nub : public IOService {
             return;
         }
         __atomic_fetch_add(&gIrqInFlight, 1u, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&self->inFlight, 1u, __ATOMIC_ACQ_REL);
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
         native_usb_stats[11] = native_usb_stats[11] + 1;
         fn(tgt, rc, self, 0);
         observeDeviceIrq(self);
-        __atomic_fetch_sub(&gIrqInFlight, 1u, __ATOMIC_ACQ_REL);
+        // Release self->inFlight BEFORE gIrqInFlight and never touch self after decrementing
+        // self->inFlight (free() may destroy self as soon as self->inFlight reaches 0).
+        __atomic_sub_fetch(&self->inFlight, 1u, __ATOMIC_ACQ_REL);
+        if (__atomic_sub_fetch(&gIrqInFlight, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            thread_wakeup((event_t)&gIrqInFlight);
+        }
     }
     void unmaskLocked() {
         if (gLineAttached && gActiveNub == this && !gIrqSleeping &&
             __atomic_load_n(&qcom_dwc3_sleep_stats[1], __ATOMIC_ACQUIRE) == 0u) {
             armcpu_spi_mask(kIrq, !enabled);
         }
-    }
-    static bool drainIrqInFlight(unsigned maxIter) {
-        for (unsigned t = 0; t < maxIter && __atomic_load_n(&gIrqInFlight, __ATOMIC_ACQUIRE) != 0u; ++t) {
-            IODelay(10);
-        }
-        return __atomic_load_n(&gIrqInFlight, __ATOMIC_ACQUIRE) == 0u;
     }
 public:
     static bool suspendIrq(bool mask) {
@@ -871,24 +885,32 @@ public:
         }
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
         if (!mask) return true;
-        // Drain any in-flight primary() ISR before dropping SN2/xo.lvl rails.
-        if (!drainIrqInFlight(500u)) {
-            // Caller clears qcom_dwc3_sleep_stats[1] = 0 and calls sleepIrqSuspend(false) to re-unmask.
-            return false;
-        }
-        return true;
+        // Bounded 5 ms drain before dropping SN2/xo.lvl rails; abort sleep quiesce if still busy.
+        return qcom_dwc3_irq_drain_bounded(&gIrqInFlight, 500u, irqDelayStep, nullptr);
     }
     static void route(QcomDwc3Nub *nub) {
         IOSimpleLock *lk = ensureIrqLock();
         const IOInterruptState istate = lk ? IOSimpleLockLockDisableInterrupt(lk) : 0;
         QcomDwc3Nub *prev = gActiveNub;
         if (gLineAttached) armcpu_spi_mask(kIrq, true);
+        if (prev && prev != nub) {
+            // Unroute prev first and wait unconditionally until all in-flight ISRs for prev exit
+            // before installing/unmasking nub or returning to host teardown.
+            gActiveNub = nullptr;
+            __asm__ volatile("dmb ish" ::: "memory");
+            if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
+            qcom_dwc3_irq_drain_unconditional(&prev->inFlight, 500u, irqDelayStep, irqSleepStep, nullptr);
+            const IOInterruptState istate2 = lk ? IOSimpleLockLockDisableInterrupt(lk) : 0;
+            gActiveNub = nub;
+            __asm__ volatile("dmb ish" ::: "memory");
+            if (nub) nub->unmaskLocked();
+            if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate2);
+            return;
+        }
         gActiveNub = nub;
         __asm__ volatile("dmb ish" ::: "memory");
         if (nub) nub->unmaskLocked();
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
-        // Wait for any primary() ISR that already latched prev before callers tear down prev.
-        if (prev && prev != nub) (void)drainIrqInFlight(5000u);
     }
     IOReturn getInterruptType(int source, int *type) override {
         if (source != 0 || !type) return kIOReturnNoInterrupt;
@@ -960,22 +982,22 @@ public:
         unmaskLocked();
         action = nullptr; target = nullptr; refcon = nullptr;
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
-        // Ensure any in-flight primary() ISR that captured target/action/refcon finishes before return.
-        (void)drainIrqInFlight(5000u);
+        // Wait unconditionally until any in-flight primary() ISR using target/refcon/this exits.
+        qcom_dwc3_irq_drain_unconditional(&inFlight, 500u, irqDelayStep, irqSleepStep, nullptr);
         return kIOReturnSuccess;
     }
     void free() override {
         IOSimpleLock *lk = ensureIrqLock();
         const IOInterruptState istate = lk ? IOSimpleLockLockDisableInterrupt(lk) : 0;
         enabled = false;
-        const bool wasActive = (gActiveNub == this);
-        if (wasActive) {
+        if (gActiveNub == this) {
             if (gLineAttached) armcpu_spi_mask(kIrq, true);
             gActiveNub = nullptr;
         }
         action = nullptr; target = nullptr; refcon = nullptr;
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
-        if (wasActive) (void)drainIrqInFlight(5000u);
+        // Always drain unconditionally even if route(nullptr) already cleared gActiveNub!
+        qcom_dwc3_irq_drain_unconditional(&inFlight, 500u, irqDelayStep, irqSleepStep, nullptr);
         IOService::free();
     }
     IOReturn enableInterrupt(int source) override {

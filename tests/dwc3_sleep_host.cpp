@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host ASan+UBSan test for QcomDwc3Sleep.h SM8550 RPMh idle-suspend vote state machine
 // and two-phase quiesce/timeout/rollback/wake orchestration semantics.
-// Build: g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I.. dwc3_sleep_host.cpp -o dwc3_sleep_host && ./dwc3_sleep_host
+// Build: g++ -std=c++17 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -I.. dwc3_sleep_host.cpp -o dwc3_sleep_host && ./dwc3_sleep_host
 #include "QcomDwc3Sleep.h"
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
+#include <thread>
 
 static unsigned gChecks = 0u;
 #define CHECK(expr)                                                                 \
@@ -209,6 +213,149 @@ int main(void) {
     // 10. Re-saving rails while awake succeeds without wiping counters
     CHECK(qcom_dwc3_sleep_save_rails(&st, kXoAddr, kSn2Addr, v_max));
     CHECK(st.quiesce_count == 37u && st.wake_count == 37u && st.sn2_active_cmd == v_max);
+
+    // 11. IRQ drain semantics (P1-02):
+    //     - Bounded sleep-quiesce drain returns false when ISR stays in flight past spin budget.
+    //     - Unconditional teardown drain (route(nullptr) / unregisterInterrupt / free) waits past
+    //       >50 ms until the concurrent in-flight primary() ISR finishes before releasing target/nub,
+    //       even when route(nullptr) already cleared active_nub before free().
+    {
+        volatile uint32_t busyCounter = 1u;
+        unsigned delayCalls = 0u;
+        auto countDelay = [](void *ctx) {
+            ++(*static_cast<unsigned *>(ctx));
+        };
+        CHECK(!qcom_dwc3_irq_drain_bounded(&busyCounter, 5u, countDelay, &delayCalls));
+        CHECK(delayCalls == 5u);
+
+        struct MockTarget {
+            uint32_t magic = 0xdeadbeefu;
+            uint32_t callbacks = 0u;
+        };
+        struct MockNub {
+            volatile uint32_t in_flight = 0u;
+            MockTarget *target = nullptr;
+            bool enabled = true;
+            uint32_t observed = 0u;
+        };
+        struct SyncCtx {
+            std::mutex mu;
+            std::condition_variable cv;
+            volatile uint32_t global_in_flight = 0u;
+            MockNub *active_nub = nullptr;
+            bool isr_entered = false;
+            bool isr_finished = false;
+        };
+
+        SyncCtx ctx;
+        MockTarget *tgt = new MockTarget();
+        MockNub *nub = new MockNub();
+        nub->target = tgt;
+        ctx.active_nub = nub;
+
+        auto delay10us = [](void *) {
+            std::this_thread::sleep_for(std::chrono::microseconds(10));
+        };
+        auto sleepWait = [](void *raw, volatile uint32_t *counter) {
+            SyncCtx *c = static_cast<SyncCtx *>(raw);
+            std::unique_lock<std::mutex> lk(c->mu);
+            c->cv.wait_for(lk, std::chrono::milliseconds(10), [&] {
+                return __atomic_load_n(counter, __ATOMIC_ACQUIRE) == 0u;
+            });
+        };
+
+        std::thread isrThread([&] {
+            MockNub *self = nullptr;
+            MockTarget *t = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(ctx.mu);
+                self = ctx.active_nub;
+                if (self && self->enabled && self->target) {
+                    t = self->target;
+                    __atomic_fetch_add(&ctx.global_in_flight, 1u, __ATOMIC_ACQ_REL);
+                    __atomic_fetch_add(&self->in_flight, 1u, __ATOMIC_ACQ_REL);
+                    ctx.isr_entered = true;
+                }
+            }
+            ctx.cv.notify_all();
+            if (!self || !t) return;
+            // Exceed the old 50 ms bounded timeout while holding target and self.
+            std::this_thread::sleep_for(std::chrono::milliseconds(70));
+            CHECK(t->magic == 0xdeadbeefu);
+            t->callbacks++;
+            self->observed++;
+            ctx.isr_finished = true;
+            __atomic_sub_fetch(&self->in_flight, 1u, __ATOMIC_ACQ_REL);
+            if (__atomic_sub_fetch(&ctx.global_in_flight, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                std::lock_guard<std::mutex> lk(ctx.mu);
+                ctx.cv.notify_all();
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(ctx.mu);
+            ctx.cv.wait(lk, [&] { return ctx.isr_entered; });
+        }
+
+        // 11a. Simulate route(nullptr) clearing active_nub while primary() is still in flight.
+        MockNub *prev = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(ctx.mu);
+            prev = ctx.active_nub;
+            ctx.active_nub = nullptr;
+        }
+        CHECK(prev == nub);
+        qcom_dwc3_irq_drain_unconditional(&prev->in_flight, 50u, delay10us, sleepWait, &ctx);
+        CHECK(ctx.isr_finished);
+
+        // 11b. Simulate unregisterInterrupt() + free() running after route(nullptr) already cleared active_nub:
+        // start a second in-flight ISR directly (e.g. raced just before route(nullptr)) and confirm free() drains
+        // unconditionally even though active_nub == nullptr.
+        ctx.isr_entered = false;
+        ctx.isr_finished = false;
+        ctx.active_nub = nub;
+        std::thread isrThread2([&] {
+            MockNub *self = nullptr;
+            MockTarget *t = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(ctx.mu);
+                self = ctx.active_nub;
+                if (self && self->enabled && self->target) {
+                    t = self->target;
+                    __atomic_fetch_add(&ctx.global_in_flight, 1u, __ATOMIC_ACQ_REL);
+                    __atomic_fetch_add(&self->in_flight, 1u, __ATOMIC_ACQ_REL);
+                    ctx.isr_entered = true;
+                }
+            }
+            ctx.cv.notify_all();
+            if (!self || !t) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(70));
+            CHECK(t->magic == 0xdeadbeefu);
+            t->callbacks++;
+            self->observed++;
+            ctx.isr_finished = true;
+            __atomic_sub_fetch(&self->in_flight, 1u, __ATOMIC_ACQ_REL);
+            if (__atomic_sub_fetch(&ctx.global_in_flight, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                std::lock_guard<std::mutex> lk(ctx.mu);
+                ctx.cv.notify_all();
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(ctx.mu);
+            ctx.cv.wait(lk, [&] { return ctx.isr_entered; });
+            ctx.active_nub = nullptr;
+            nub->enabled = false;
+            nub->target = nullptr;
+        }
+        qcom_dwc3_irq_drain_unconditional(&nub->in_flight, 50u, delay10us, sleepWait, &ctx);
+        CHECK(ctx.isr_finished);
+        CHECK(tgt->callbacks == 2u && nub->observed == 2u);
+        delete tgt;
+        delete nub;
+        isrThread.join();
+        isrThread2.join();
+    }
 
     printf("dwc3_sleep_host: PASS (%u checks)\n", gChecks);
     return 0;
