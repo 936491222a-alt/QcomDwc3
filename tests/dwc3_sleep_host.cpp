@@ -77,6 +77,12 @@ int main(void) {
     qcom_dwc3_sleep_abort_quiesce(nullptr, true);
     qcom_dwc3_sleep_commit_wake(nullptr);
     qcom_dwc3_sleep_mark_restore_failed(nullptr);
+    CHECK(qcom_dwc3_sleep_abort_rc(nullptr) == QCOM_DWC3_SLEEP_ERR_AWAKE);
+    CHECK(QCOM_DWC3_SLEEP_ALREADY_QUIESCED == 2);
+    CHECK(QCOM_DWC3_SLEEP_OK == 1);
+    CHECK(QCOM_DWC3_SLEEP_NOOP == 0);
+    CHECK(QCOM_DWC3_SLEEP_ERR_AWAKE == -1);
+    CHECK(QCOM_DWC3_SLEEP_ERR_QUIESCED == -2);
 
     // 3. Uninitialized state refuses invalid rail saves (including xo_addr == sn2_addr) and emits no writes
     CHECK(st.rails_saved == 0u && st.quiesced == 0u);
@@ -144,11 +150,13 @@ int main(void) {
     // 6a. Abort with rails confirmed awake (pre-trigger fail or full rollback confirmed OK):
     qcom_dwc3_sleep_abort_quiesce(&st, true);
     CHECK(st.quiesced == 0u && st.quiesce_count == 0u && st.quiesce_fail_count == 1u);
+    CHECK(qcom_dwc3_sleep_abort_rc(&st) == QCOM_DWC3_SLEEP_ERR_AWAKE);
 
     // 6b. Abort with indeterminate timeout / failed rollback: MUST force quiesced=1 so next wake restores BOTH!
     CHECK(qcom_dwc3_sleep_plan_quiesce(&st, &idle, pairs) == 2u);
     qcom_dwc3_sleep_abort_quiesce(&st, false);
     CHECK(st.quiesced == 1u && st.quiesce_count == 0u && st.quiesce_fail_count == 2u);
+    CHECK(qcom_dwc3_sleep_abort_rc(&st) == QCOM_DWC3_SLEEP_ERR_QUIESCED);
     CHECK(qcom_dwc3_sleep_plan_wake(&st, pairs) == 2u);
     CHECK(pairs[0].address == kXoAddr  && pairs[0].value == 3u);
     CHECK(pairs[1].address == kSn2Addr && pairs[1].value == v_mid);

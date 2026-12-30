@@ -831,13 +831,19 @@ class QcomDwc3Nub : public IOService {
             return;
         }
         QcomDwc3Nub *self = gActiveNub;
-        IOInterruptAction fn = self ? self->action : nullptr;
-        OSObject *tgt = self ? self->target : nullptr;
-        void *rc = self ? self->refcon : nullptr;
+        const bool en = self ? self->enabled : false;
+        IOInterruptAction fn = (self && en) ? self->action : nullptr;
+        OSObject *tgt = (self && en) ? self->target : nullptr;
+        void *rc = (self && en) ? self->refcon : nullptr;
+        if (!self || !fn) {
+            if (gLineAttached) armcpu_spi_mask(kIrq, true);
+            if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
+            return;
+        }
         __atomic_fetch_add(&gIrqInFlight, 1u, __ATOMIC_ACQ_REL);
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
         native_usb_stats[11] = native_usb_stats[11] + 1;
-        if (self && fn) fn(tgt, rc, self, 0);
+        fn(tgt, rc, self, 0);
         observeDeviceIrq(self);
         __atomic_fetch_sub(&gIrqInFlight, 1u, __ATOMIC_ACQ_REL);
     }
@@ -846,6 +852,12 @@ class QcomDwc3Nub : public IOService {
             __atomic_load_n(&qcom_dwc3_sleep_stats[1], __ATOMIC_ACQUIRE) == 0u) {
             armcpu_spi_mask(kIrq, !enabled);
         }
+    }
+    static bool drainIrqInFlight(unsigned maxIter) {
+        for (unsigned t = 0; t < maxIter && __atomic_load_n(&gIrqInFlight, __ATOMIC_ACQUIRE) != 0u; ++t) {
+            IODelay(10);
+        }
+        return __atomic_load_n(&gIrqInFlight, __ATOMIC_ACQUIRE) == 0u;
     }
 public:
     static bool suspendIrq(bool mask) {
@@ -860,10 +872,7 @@ public:
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
         if (!mask) return true;
         // Drain any in-flight primary() ISR before dropping SN2/xo.lvl rails.
-        for (unsigned t = 0; t < 500u && __atomic_load_n(&gIrqInFlight, __ATOMIC_ACQUIRE) != 0u; ++t) {
-            IODelay(10);
-        }
-        if (__atomic_load_n(&gIrqInFlight, __ATOMIC_ACQUIRE) != 0u) {
+        if (!drainIrqInFlight(500u)) {
             // Caller clears qcom_dwc3_sleep_stats[1] = 0 and calls sleepIrqSuspend(false) to re-unmask.
             return false;
         }
@@ -872,11 +881,14 @@ public:
     static void route(QcomDwc3Nub *nub) {
         IOSimpleLock *lk = ensureIrqLock();
         const IOInterruptState istate = lk ? IOSimpleLockLockDisableInterrupt(lk) : 0;
+        QcomDwc3Nub *prev = gActiveNub;
         if (gLineAttached) armcpu_spi_mask(kIrq, true);
         gActiveNub = nub;
         __asm__ volatile("dmb ish" ::: "memory");
         if (nub) nub->unmaskLocked();
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
+        // Wait for any primary() ISR that already latched prev before callers tear down prev.
+        if (prev && prev != nub) (void)drainIrqInFlight(5000u);
     }
     IOReturn getInterruptType(int source, int *type) override {
         if (source != 0 || !type) return kIOReturnNoInterrupt;
@@ -948,7 +960,23 @@ public:
         unmaskLocked();
         action = nullptr; target = nullptr; refcon = nullptr;
         if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
+        // Ensure any in-flight primary() ISR that captured target/action/refcon finishes before return.
+        (void)drainIrqInFlight(5000u);
         return kIOReturnSuccess;
+    }
+    void free() override {
+        IOSimpleLock *lk = ensureIrqLock();
+        const IOInterruptState istate = lk ? IOSimpleLockLockDisableInterrupt(lk) : 0;
+        enabled = false;
+        const bool wasActive = (gActiveNub == this);
+        if (wasActive) {
+            if (gLineAttached) armcpu_spi_mask(kIrq, true);
+            gActiveNub = nullptr;
+        }
+        action = nullptr; target = nullptr; refcon = nullptr;
+        if (lk) IOSimpleLockUnlockEnableInterrupt(lk, istate);
+        if (wasActive) (void)drainIrqInFlight(5000u);
+        IOService::free();
     }
     IOReturn enableInterrupt(int source) override {
         if (source != 0) return kIOReturnNoInterrupt;
@@ -1619,14 +1647,14 @@ void leaveRole(int role) {
         if (native_usb_stats[13] != before || !__atomic_load_n(&gUsbHostTracker.powered_on, __ATOMIC_ACQUIRE))
             QcomDwc3Nub::route(nullptr);
     } else if (role == kRoleHost && gHostNub) {
-        // A removed PCI controller's path: the family stops its devices and the controller.
+        // A removed PCI controller's path: unroute and drain IRQ before terminating/releasing the nub.
         __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
+        QcomDwc3Nub::route(nullptr);
         gHostNub->terminate(kIOServiceSynchronous);
         gHostNub->PMstop();
         gHostNub->release();
         gHostNub = nullptr; gHost = nullptr;
         gHostPortsSeen = 0; gHostHubsSeen = 0; gHostDevsSeen = 0;
-        QcomDwc3Nub::route(nullptr);
     }
 }
 void waitXhciCnrClear() {
@@ -2145,6 +2173,13 @@ extern "C" int qcom_dwc3_sleep_quiesce(void) {
     IOLockLock(roleLock);
     IOLockLock(phyLock);
     IOLockLock(sleepLock);
+    if (gSleepState.quiesced != 0u) {
+        syncSleepStatsLocked();
+        IOLockUnlock(sleepLock);
+        IOLockUnlock(phyLock);
+        IOLockUnlock(roleLock);
+        return QCOM_DWC3_SLEEP_ALREADY_QUIESCED;
+    }
     qcom_dwc3_sleep_snapshot snap = {};
     snap.role_applied = gRoleApplied;
     snap.role_wanted = gRoleWanted;
@@ -2159,7 +2194,7 @@ extern "C" int qcom_dwc3_sleep_quiesce(void) {
     snap.active_holds = gSleepHoldCount;
     qcom_dwc3_rpmh_pair pairs[2];
     const unsigned n = qcom_dwc3_sleep_plan_quiesce(&gSleepState, &snap, pairs);
-    int rc = 0;
+    int rc = QCOM_DWC3_SLEEP_NOOP;
     if (n) {
         // Publish quiescing state (seq_cst) and mask+drain USB SPI BEFORE dropping SN2/xo.lvl
         // so no in-flight ISR or lockless observer touches DWC3/QSCRATCH/SMMU MMIO during power-down.
@@ -2172,7 +2207,7 @@ extern "C" int qcom_dwc3_sleep_quiesce(void) {
             IOLockUnlock(sleepLock);
             IOLockUnlock(phyLock);
             IOLockUnlock(roleLock);
-            return 0;
+            return QCOM_DWC3_SLEEP_NOOP;
         }
         gSleepMaskedIrq = true;
         RpmhSendRc sRc = kRpmhPreFail;
@@ -2211,10 +2246,10 @@ extern "C" int qcom_dwc3_sleep_quiesce(void) {
         }
         if (sRc == kRpmhOk) {
             qcom_dwc3_sleep_commit_quiesce(&gSleepState);
-            rc = 1;
+            rc = QCOM_DWC3_SLEEP_OK;
         } else {
             qcom_dwc3_sleep_abort_quiesce(&gSleepState, railsAwake);
-            rc = -1;
+            rc = qcom_dwc3_sleep_abort_rc(&gSleepState);
         }
         syncSleepStatsLocked();
         if (gSleepState.quiesced == 0u && gSleepMaskedIrq) {

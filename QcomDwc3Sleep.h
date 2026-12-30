@@ -18,9 +18,13 @@
 // Both exported sleep functions (as well as qcom_dwc3_format_diag() and
 // qcom_dwc3_usb_host_attached(), which acquire gSleepLock via SleepReadGuard) require
 // sleepable thread context (never call from IRQ/spinlock/panic context).
-// Return values: 1 = transitioned, 0 = no-op / skipped (busy or already in target state),
-// -1 = RPMh error. Physical SM8550 CXSD/DDR sleep residency and USB/DP resume verification
-// are pending.
+// Return values:
+//   2 (QCOM_DWC3_SLEEP_ALREADY_QUIESCED) = already quiesced (rails still down)
+//   1 (QCOM_DWC3_SLEEP_OK)               = transitioned
+//   0 (QCOM_DWC3_SLEEP_NOOP)             = skipped (busy, rails not saved, or already awake)
+//  -1 (QCOM_DWC3_SLEEP_ERR_AWAKE)        = RPMh error; rails confirmed awake (pre-trigger fail or rollback ok)
+//  -2 (QCOM_DWC3_SLEEP_ERR_QUIESCED)     = RPMh error; power state uncertain / rollback failed (quiesced=1)
+// Physical SM8550 CXSD/DDR sleep residency and USB/DP resume verification are pending.
 #ifndef QCOM_DWC3_SLEEP_H
 #define QCOM_DWC3_SLEEP_H
 
@@ -30,6 +34,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define QCOM_DWC3_SLEEP_ALREADY_QUIESCED 2
+#define QCOM_DWC3_SLEEP_OK               1
+#define QCOM_DWC3_SLEEP_NOOP             0
+#define QCOM_DWC3_SLEEP_ERR_AWAKE       -1
+#define QCOM_DWC3_SLEEP_ERR_QUIESCED    -2
 
 #define QCOM_DWC3_RPMH_XO_ACTIVE   3u
 #define QCOM_DWC3_RPMH_XO_SLEEP    0u
@@ -165,6 +175,10 @@ static inline void qcom_dwc3_sleep_abort_quiesce(struct qcom_dwc3_sleep_state *s
     if (!st || !st->rails_saved) return;
     st->quiesce_fail_count++;
     st->quiesced = rails_confirmed_awake ? 0u : 1u;
+}
+
+static inline int qcom_dwc3_sleep_abort_rc(const struct qcom_dwc3_sleep_state *st) {
+    return (st && st->quiesced) ? QCOM_DWC3_SLEEP_ERR_QUIESCED : QCOM_DWC3_SLEEP_ERR_AWAKE;
 }
 
 /* Two-phase wake: plan emits xo.lvl=3 FIRST, saved SN2 active vote SECOND without mutating
