@@ -1757,7 +1757,7 @@ static void ensureHostTreePower(QcomDwc3Xhci *host) {
     if (clsPm) gHostClassPmForced += clsPm;
 }
 
-void enterHost() {
+bool enterHost() {
     closeDiag(kDiagTransitioning | kDiagHostClosed);
     applyDwc3HostQuirks(true);
     gDiagGate.clearFlags(kDiagTransitioning);
@@ -1807,6 +1807,7 @@ void enterHost() {
     if (done) {
         gHostNub = nub;
         gDiagGate.clearFlags(kDiagHostClosed);
+        return true;
     } else {
         __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
         if (nub) {
@@ -1817,12 +1818,17 @@ void enterHost() {
                 nub->PMstop();
                 nub->release();
             } else {
-                IOLog("qcom-dwc3: failed host nub terminate failed; retaining nub\n");
+                // Retain ownership in gHostNub so roleThread retries leaveRole(kRoleHost)
+                // until terminate() succeeds instead of leaking or racing a role switch.
+                gHostNub = nub;
+                IOLog("qcom-dwc3: failed host nub terminate failed; deferring teardown to roleThread\n");
+                return false;
             }
         }
+        return true;
     }
 }
-void enterRole(int role) {
+bool enterRole(int role) {
     if (role == kRoleNone) {
         qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
         if (gRetimerReady && !__atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE)) {
@@ -1832,20 +1838,21 @@ void enterRole(int role) {
             }
             if (gPhyMuxLock) IOLockUnlock(gPhyMuxLock);
         }
-        return;
+        return true;
     }
     followOrientation(role == kRoleHost);
     setCoreRole(role);
     if (role == kRoleHost) {
         vbusOverride(false);
-        enterHost();
+        return enterHost();
     } else {
-        if (!gController) return;
+        if (!gController) return true;
         qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, true);
         QcomDwc3Nub::route(gDeviceNub);
         // A USB host on the cable: lockdownd's launch event, then the family goes on the bus when configd's description arrives.
         IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
         native_usb_stats[20] = (uint32_t)gController->cable(true);
+        return true;
     }
 }
 void hostStats() {
@@ -1896,7 +1903,12 @@ void roleThread(void *, wait_result_t) {
         }
         hostTeardownPending = false;
         gRoleApplied = kRoleNone;
-        enterRole(role);
+        if (!enterRole(role)) {
+            gRoleApplied = kRoleHost;
+            hostTeardownPending = true;
+            IOSleep(100);
+            continue;
+        }
         gRoleApplied = role;
         native_usb_stats[44] = (uint32_t)role | (uint32_t)gRoleWanted << 8 | (uint32_t)gCoreRole << 16;
         native_usb_stats[45] = native_usb_stats[45] + 1;
