@@ -9,6 +9,7 @@
 #include "QcomQmpUsb3.h"
 #include "GeniI2c.h"
 #include "QcomUcsi.h"
+#include "QcomDwc3XhciHelpers.h"
 #include "QcomRpmh.h"
 #include "AppsSmmuLock.h"
 #include <IOKit/IOLib.h>
@@ -735,37 +736,19 @@ OSDefineMetaClassAndStructors(QcomDwc3Xdci, AppleUSBXDCI)
 Region gGlobals, gXhciRegs;
 volatile bool gHostRoleActive;
 volatile uint32_t gCoreTransitioning;
-static constexpr uint32_t kDiagTransitioning = 1u << 31;
-static constexpr uint32_t kDiagHostClosed = 1u << 30;
-static constexpr uint32_t kDiagReaderMask = 0x3fffffffu;
-volatile uint32_t gDiagState = kDiagHostClosed;
+static constexpr uint32_t kDiagTransitioning = QcomDwc3DiagGate::kTransitioning;
+static constexpr uint32_t kDiagHostClosed = QcomDwc3DiagGate::kHostClosed;
+static QcomDwc3DiagGate gDiagGate;
 IOLock *gDiagSnapLock;
 struct DiagReaderGuard {
-    bool held = false;
-    bool coreReadable = false;
-    bool hostReadable = false;
-    DiagReaderGuard() {
-        uint32_t cur = __atomic_load_n(&gDiagState, __ATOMIC_ACQUIRE);
-        for (;;) {
-            if ((cur & kDiagTransitioning) || ((cur & kDiagReaderMask) >= kDiagReaderMask)) return;
-            if (__atomic_compare_exchange_n(&gDiagState, &cur, cur + 1u, true,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                held = true;
-                coreReadable = true;
-                hostReadable = ((cur & kDiagHostClosed) == 0u);
-                return;
-            }
-        }
-    }
-    ~DiagReaderGuard() {
-        if (held) __atomic_fetch_sub(&gDiagState, 1u, __ATOMIC_RELEASE);
-    }
+    QcomDwc3DiagGate::ReaderGuard inner;
+    bool coreReadable;
+    bool hostReadable;
+    DiagReaderGuard()
+        : inner(gDiagGate), coreReadable(inner.coreReadable), hostReadable(inner.hostReadable) {}
 };
 static void closeDiag(uint32_t flags) {
-    __atomic_fetch_or(&gDiagState, flags, __ATOMIC_ACQ_REL);
-    while ((__atomic_load_n(&gDiagState, __ATOMIC_ACQUIRE) & kDiagReaderMask) != 0u) {
-        IOSleep(1);
-    }
+    gDiagGate.close(flags, []() { IOSleep(1); });
 }
 struct XhciDiagStats {
     volatile uint32_t secAttached, secPolls, secProgress, normProgress, secSkip, secFastPolls, secDrains;
@@ -839,11 +822,8 @@ static bool readRingLastEvent(const volatile uint32_t *ir, uint32_t &outIdx, uin
     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
     const uint32_t len = seg[2] & 0xffffu;
     const uint64_t erdp = readReg64LoHi(ir + 6) & ~15ull;
-    if (!base || (base & 15ull) || len < 16u || len > 4096u) return false;
-    const uint64_t span = 16ull * len;
-    if (base > UINT64_MAX - (span - 1ull) || erdp < base || erdp - base >= span) return false;
-    uint32_t idx = static_cast<uint32_t>((erdp - base) / 16u);
-    idx = idx ? (idx - 1u) : (len - 1u);
+    if (!qcom_dwc3_ring_validate_single_seg(ir[2] & 0xffffu, base, len, erdp)) return false;
+    const uint32_t idx = qcom_dwc3_ring_last_event_index(base, len, erdp);
     if (!readDmaWords(base + 16ull * idx, outEv)) return false;
     outIdx = idx;
     return true;
@@ -934,14 +914,14 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         const uint32_t hcc1 = regs[0x10 / 4];
         const uint32_t maxSlots = regs[1] & 0xffu;
         const volatile uint32_t *op = (capLen >= 0x20u && capLen <= 0x100u && !(capLen & 3u)) ? (regs + capLen / 4) : nullptr;
-        if (normalReady && (normal[2] & 0xffffu) >= 1u) {
+        if (normalReady && (normal[2] & 0xffffu) == 1u) {
             const uint64_t erst = readReg64LoHi(normal + 4) & ~63ull;
             uint32_t seg[4];
             if (readDmaWords(erst, seg)) {
                 const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                 const uint32_t len = seg[2] & 0xffffu;
                 const uint64_t erdp = normalBefore & ~15ull;
-                if (base && len >= 16u && len <= 4096u && erdp >= base && erdp - base < 16ull * len) {
+                if (qcom_dwc3_ring_validate_single_seg(normal[2] & 0xffffu, base, len, erdp)) {
                     const uint32_t curIdx = static_cast<uint32_t>((erdp - base) / 16u);
                     uint32_t pev[4];
                     if (readDmaWords(erdp, pev)) {
@@ -986,26 +966,21 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
                    gXhciRegs.va == regs && getPowerState() == 3;
         };
         bool anyIsoMoved = false;
+        bool anyIsoWork = false;
         bool anyNormMoved = false;
         if (isoReady && secondaryIsoSource) {
 #if defined(QCOM_DWC3_HAS_XHCI_ISO_FILTER)
-            uint64_t isoPassBefore = isoBefore;
-            for (uint32_t pass = 0; pass < 16u; ++pass) {
-                const bool wantAction = secondaryIsoFilter(this, secondaryIsoSource);
-                if (!regsStillActive()) break;
-                uint64_t isoPassAfter = readReg64LoHi(iso + 6);
-                bool erdpMoved = ((isoPassBefore ^ isoPassAfter) & ~15ull) != 0ull;
-                if (wantAction || erdpMoved) {
-                    secondaryIsoAction(this, secondaryIsoSource, 0);
-                    if (!regsStillActive()) break;
-                    isoPassAfter = readReg64LoHi(iso + 6);
-                    erdpMoved = ((isoPassBefore ^ isoPassAfter) & ~15ull) != 0ull;
-                }
-                if (!erdpMoved) break;
-                anyIsoMoved = true;
-                __atomic_fetch_add(&gXhciDiag.isoDrains, 1u, __ATOMIC_RELAXED);
-                isoPassBefore = isoPassAfter;
-            }
+            const QcomDwc3IsoDrainResult isoRes = qcom_dwc3_drain_iso_ring(
+                isoBefore,
+                [&]() { return secondaryIsoFilter(this, secondaryIsoSource); },
+                [&](int count) { secondaryIsoAction(this, secondaryIsoSource, count); },
+                [&]() { return readReg64LoHi(iso + 6); },
+                [&]() { return (iso[0] & 1u) != 0u; },
+                regsStillActive);
+            anyIsoMoved = isoRes.anyMoved;
+            anyIsoWork = isoRes.anyWork;
+            if (isoRes.passes) __atomic_fetch_add(&gXhciDiag.isoDrains, isoRes.passes, __ATOMIC_RELAXED);
+            if (!isoRes.regsActive) return false;
 #else
             secondaryIsoFilter(this, secondaryIsoSource);
             secondaryIsoAction(this, secondaryIsoSource, 0);
@@ -1030,7 +1005,7 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         __atomic_store_n(&gXhciDiag.normAfter, normalAfter, __ATOMIC_RELAXED);
         __atomic_store_n(&gXhciDiag.isoAfter, isoAfter, __ATOMIC_RELAXED);
         const bool normDelta = anyNormMoved || (((normalBefore ^ normalAfter) & ~15ull) != 0ull);
-        const bool isoDelta = anyIsoMoved || (((isoBefore ^ isoAfter) & ~15ull) != 0ull);
+        const bool isoDelta = anyIsoMoved || anyIsoWork || (((isoBefore ^ isoAfter) & ~15ull) != 0ull);
         if (normDelta) {
             __atomic_fetch_add(&gXhciDiag.normProgress, 1u, __ATOMIC_RELAXED);
         }
@@ -1046,19 +1021,9 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
                     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                     const uint32_t len = seg[2] & 0xffffu;
                     const uint64_t erdp = normalAfter & ~15ull;
-                    const uint64_t span = 16ull * len;
-                    if (base && !(base & 15ull) && len >= 16u && len <= 4096u &&
-                        base <= UINT64_MAX - (span - 1ull) && erdp >= base && erdp - base < span) {
-                        const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
-                        const uint64_t prev = normalBefore & ~15ull;
-                        uint32_t steps = 1u;
-                        uint32_t startIdx = endIdx ? (endIdx - 1u) : (len - 1u);
-                        if (prev >= base && prev - base < 16ull * len) {
-                            const uint32_t prevIdx = static_cast<uint32_t>((prev - base) / 16u);
-                            const uint32_t delta = (endIdx + len - prevIdx) % len;
-                            steps = (delta > 0u) ? (delta > 16u ? 16u : delta) : (len < 16u ? len : 16u);
-                            startIdx = (endIdx + len - steps) % len;
-                        }
+                    if (qcom_dwc3_ring_validate_single_seg(normal[2] & 0xffffu, base, len, erdp)) {
+                        uint32_t startIdx = 0u, steps = 0u;
+                        qcom_dwc3_ir1_scan_window(base, len, normalBefore & ~15ull, erdp, startIdx, steps);
                         for (uint32_t s = 0; s < steps; ++s) {
                             const uint32_t idx = (startIdx + s) % len;
                             uint32_t ev[4];
@@ -1182,6 +1147,7 @@ public:
             if (IOWorkLoop *loop = secondaryIsoSource->getWorkLoop()) loop->removeEventSource(secondaryIsoSource);
             OSSafeReleaseNULL(secondaryIsoSource);
         }
+        gDiagGate.close(kDiagHostClosed, []() { IOSleep(1); });
         AppleUSBXHCI::stop(provider);
     }
 
@@ -1406,7 +1372,7 @@ void leaveRole(int role) {
         gHostNub = nullptr; gHost = nullptr;
         gHostPortsSeen = 0; gHostHubsSeen = 0; gHostDevsSeen = 0;
         QcomDwc3Nub::route(nullptr);
-        __atomic_fetch_and(&gDiagState, ~kDiagTransitioning, __ATOMIC_RELEASE);
+        gDiagGate.clearFlags(kDiagTransitioning);
     }
 }
 void waitXhciCnrClear() {
@@ -1533,7 +1499,7 @@ void setCoreRole(int role) {
     if (role == kRoleDevice) qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, true);
     __atomic_store_n(&gHostRoleActive, toHost, __ATOMIC_RELEASE);
     __atomic_store_n(&gCoreTransitioning, 0u, __ATOMIC_RELEASE);
-    __atomic_fetch_and(&gDiagState, ~kDiagTransitioning, __ATOMIC_RELEASE);
+    gDiagGate.clearFlags(kDiagTransitioning);
 }
 // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
 void followOrientation(bool hostMode) {
@@ -1661,7 +1627,9 @@ static void ensureHostTreePower(QcomDwc3Xhci *host) {
 }
 
 void enterHost() {
+    closeDiag(kDiagTransitioning | kDiagHostClosed);
     applyDwc3HostQuirks(true);
+    gDiagGate.clearFlags(kDiagTransitioning);
     __atomic_store_n(&gHostRoleActive, true, __ATOMIC_RELEASE);
     QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
     // DWC3_XHCI_REGS_END: the host registers below the global ones.
@@ -1705,7 +1673,7 @@ void enterHost() {
     OSSafeReleaseNULL(ranges); OSSafeReleaseNULL(range); OSSafeReleaseNULL(zero);
     if (done) {
         gHostNub = nub;
-        __atomic_fetch_and(&gDiagState, ~kDiagHostClosed, __ATOMIC_RELEASE);
+        gDiagGate.clearFlags(kDiagHostClosed);
     } else {
         __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
         if (nub) {QcomDwc3Nub::route(nullptr); nub->terminate(kIOServiceSynchronous); nub->PMstop(); nub->release();}
@@ -2183,13 +2151,13 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
                            ev2[0], ev2[1], ev2[2], ev2[3]);
                 }
             }
-            if ((ir0[2] & 0xffffu) >= 1u) {
+            if ((ir0[2] & 0xffffu) == 1u) {
                 uint32_t seg[4];
                 if (readDmaWords(readReg64LoHi(ir0 + 4) & ~63ull, seg)) {
                     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                     const uint32_t len = seg[2] & 0xffffu;
                     const uint64_t erdp = readReg64LoHi(ir0 + 6) & ~15ull;
-                    if (base && len >= 16u && len <= 4096u && erdp >= base && erdp - base < 16ull * len) {
+                    if (qcom_dwc3_ring_validate_single_seg(ir0[2] & 0xffffu, base, len, erdp)) {
                         const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
                         uint32_t foundIdx[4] = {};
                         uint32_t foundEv[4][4] = {};
