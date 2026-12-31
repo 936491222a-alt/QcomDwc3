@@ -735,11 +735,44 @@ OSDefineMetaClassAndStructors(QcomDwc3Xdci, AppleUSBXDCI)
 Region gGlobals, gXhciRegs;
 volatile bool gHostRoleActive;
 volatile uint32_t gCoreTransitioning;
+static constexpr uint32_t kDiagTransitioning = 1u << 31;
+static constexpr uint32_t kDiagHostClosed = 1u << 30;
+static constexpr uint32_t kDiagReaderMask = 0x3fffffffu;
+volatile uint32_t gDiagState = kDiagHostClosed;
+IOLock *gDiagSnapLock;
+struct DiagReaderGuard {
+    bool held = false;
+    bool coreReadable = false;
+    bool hostReadable = false;
+    DiagReaderGuard() {
+        uint32_t cur = __atomic_load_n(&gDiagState, __ATOMIC_ACQUIRE);
+        for (;;) {
+            if ((cur & kDiagTransitioning) || ((cur & kDiagReaderMask) >= kDiagReaderMask)) return;
+            if (__atomic_compare_exchange_n(&gDiagState, &cur, cur + 1u, true,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                held = true;
+                coreReadable = true;
+                hostReadable = ((cur & kDiagHostClosed) == 0u);
+                return;
+            }
+        }
+    }
+    ~DiagReaderGuard() {
+        if (held) __atomic_fetch_sub(&gDiagState, 1u, __ATOMIC_RELEASE);
+    }
+};
+static void closeDiag(uint32_t flags) {
+    __atomic_fetch_or(&gDiagState, flags, __ATOMIC_ACQ_REL);
+    while ((__atomic_load_n(&gDiagState, __ATOMIC_ACQUIRE) & kDiagReaderMask) != 0u) {
+        IOSleep(1);
+    }
+}
 struct XhciDiagStats {
-    volatile uint32_t secAttached, secPolls, secProgress, secSkip, secFastPolls, secDrains;
+    volatile uint32_t secAttached, secPolls, secProgress, normProgress, secSkip, secFastPolls, secDrains;
+    volatile uint32_t isoFilterCalls, isoFilterTrue, isoActionCalls, isoProgress, isoDrains;
     volatile uint32_t normIman, isoIman;
     volatile uint64_t normBefore, normAfter, isoBefore, isoAfter;
-    volatile uint32_t dbCmd, dbEp0, dbLastSlot, dbLastTarget;
+    volatile uint32_t dbCmd, dbEp0, dbNonEp0, dbLastSlot, dbLastTarget;
     volatile uint32_t dbLastRc;
 } gXhciDiag;
 // The interrupter code below is built only when the class layout names those methods; without it these stay unused.
@@ -799,14 +832,16 @@ static XhciFailSnap gFirstFail, gLastFail, gPreFail, gStuckEp0;
     if (readDmaWords(aligned + 32ull, snap.trb2)) snap.haveTrb2 = 1u;
 }
 static bool readRingLastEvent(const volatile uint32_t *ir, uint32_t &outIdx, uint32_t outEv[4]) {
-    if (!ir || (ir[2] & 0xffffu) < 1u) return false;
+    if (!ir || (ir[2] & 0xffffu) != 1u) return false;
     const uint64_t erst = readReg64LoHi(ir + 4) & ~63ull;
     uint32_t seg[4];
     if (!readDmaWords(erst, seg)) return false;
     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
     const uint32_t len = seg[2] & 0xffffu;
     const uint64_t erdp = readReg64LoHi(ir + 6) & ~15ull;
-    if (!base || len < 16u || len > 4096u || erdp < base || erdp - base >= 16ull * len) return false;
+    if (!base || (base & 15ull) || len < 16u || len > 4096u) return false;
+    const uint64_t span = 16ull * len;
+    if (base > UINT64_MAX - (span - 1ull) || erdp < base || erdp - base >= span) return false;
     uint32_t idx = static_cast<uint32_t>((erdp - base) / 16u);
     idx = idx ? (idx - 1u) : (len - 1u);
     if (!readDmaWords(base + 16ull * idx, outEv)) return false;
@@ -823,15 +858,31 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
     uint64_t lastActivityAbs = 0;
     uint64_t idleWindowAbs = 0;
 
-    static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *) {
+    static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *source) {
         auto *host = static_cast<QcomDwc3Xhci *>(owner);
-        if (!host || host->isInactive() || !gHostRoleActive || !gXhciRegs.va || host->getPowerState() != 3) return false;
+        if (!host || !source || host->isInactive() ||
+            !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) ||
+            !gXhciRegs.va || host->getPowerState() != 3)
+            return false;
+#if defined(QCOM_DWC3_HAS_XHCI_ISO_FILTER)
+        __atomic_fetch_add(&gXhciDiag.isoFilterCalls, 1u, __ATOMIC_RELAXED);
+        const bool pending = host->AppleUSBXHCI::isochronousFilterInterrupt(source);
+        if (pending) __atomic_fetch_add(&gXhciDiag.isoFilterTrue, 1u, __ATOMIC_RELAXED);
+        return pending;
+#else
         return false;
+#endif
     }
 
     static void secondaryIsoAction(OSObject *owner, IOInterruptEventSource *source, int count) {
         auto *host = static_cast<QcomDwc3Xhci *>(owner);
-        if (!host || host->isInactive() || !gHostRoleActive || !gXhciRegs.va || host->getPowerState() != 3) return;
+        if (!host || !source || host->isInactive() ||
+            !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) ||
+            !gXhciRegs.va || host->getPowerState() != 3)
+            return;
+        __atomic_fetch_add(&gXhciDiag.isoActionCalls, 1u, __ATOMIC_RELAXED);
         host->AppleUSBXHCI::isochronousInterrupt(source, count);
     }
 
@@ -839,7 +890,9 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         auto *host = static_cast<QcomDwc3Xhci *>(owner);
         if (!host || host->isInactive() || !__atomic_load_n(&gXhciDiag.secAttached, __ATOMIC_ACQUIRE)) return;
         bool progress = false;
-        if (gXhciRegs.va && gHostRoleActive && host->getPowerState() == 3) progress = host->serviceSecondaryInterrupts();
+        if (gXhciRegs.va && __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) && host->getPowerState() == 3) {
+            progress = host->serviceSecondaryInterrupts();
+        }
         if (!host->isInactive() && __atomic_load_n(&gXhciDiag.secAttached, __ATOMIC_ACQUIRE) && timer) {
             const uint64_t now = mach_absolute_time();
             if (progress) host->lastActivityAbs = now;
@@ -857,7 +910,8 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
 
     bool serviceSecondaryInterrupts() {
         const auto *regs = gXhciRegs.va;
-        if (!regs || !gHostRoleActive || __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE)) {
+        if (!regs || !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE)) {
             __atomic_fetch_add(&gXhciDiag.secSkip, 1u, __ATOMIC_RELAXED);
             return false;
         }
@@ -871,10 +925,10 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         const bool isoReady = count > 2 && (iso[2] & 0xffffu) != 0;
         const uint64_t normalBefore = normalReady ? readReg64LoHi(normal + 6) : 0;
         const uint64_t isoBefore = isoReady ? readReg64LoHi(iso + 6) : 0;
-        gXhciDiag.normIman = normalReady ? normal[0] : 0;
-        gXhciDiag.isoIman = isoReady ? iso[0] : 0;
-        gXhciDiag.normBefore = normalBefore;
-        gXhciDiag.isoBefore = isoBefore;
+        __atomic_store_n(&gXhciDiag.normIman, normalReady ? normal[0] : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.isoIman, isoReady ? iso[0] : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.normBefore, normalBefore, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.isoBefore, isoBefore, __ATOMIC_RELAXED);
         // Pre-ioInterrupt peek on ir1 to capture SETUP/DATA/STATUS TRBs and Cycle bits before AppleUSBXHCI retires them.
         const uint32_t capLen = regs[0] & 0xffu;
         const uint32_t hcc1 = regs[0x10 / 4];
@@ -914,41 +968,87 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
                                 }
                             }
                             snap.count = ++gPreFailCount;
-                            gPreFail = snap;
+                            if (gDiagSnapLock) {
+                                IOLockLock(gDiagSnapLock);
+                                gPreFail = snap;
+                                IOLockUnlock(gDiagSnapLock);
+                            }
                         }
                     }
                 }
             }
         }
         // SM8550 routes a single SPI (kIrq) to Interrupter 0. Service the normal (1) and isochronous (2) rings on the xHCI work loop.
+        auto regsStillActive = [&]() -> bool {
+            return !isInactive() &&
+                   __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) &&
+                   !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&
+                   gXhciRegs.va == regs && getPowerState() == 3;
+        };
+        bool anyIsoMoved = false;
+        bool anyNormMoved = false;
         if (isoReady && secondaryIsoSource) {
+#if defined(QCOM_DWC3_HAS_XHCI_ISO_FILTER)
+            uint64_t isoPassBefore = isoBefore;
+            for (uint32_t pass = 0; pass < 16u; ++pass) {
+                const bool wantAction = secondaryIsoFilter(this, secondaryIsoSource);
+                if (!regsStillActive()) break;
+                uint64_t isoPassAfter = readReg64LoHi(iso + 6);
+                bool erdpMoved = ((isoPassBefore ^ isoPassAfter) & ~15ull) != 0ull;
+                if (wantAction || erdpMoved) {
+                    secondaryIsoAction(this, secondaryIsoSource, 0);
+                    if (!regsStillActive()) break;
+                    isoPassAfter = readReg64LoHi(iso + 6);
+                    erdpMoved = ((isoPassBefore ^ isoPassAfter) & ~15ull) != 0ull;
+                }
+                if (!erdpMoved) break;
+                anyIsoMoved = true;
+                __atomic_fetch_add(&gXhciDiag.isoDrains, 1u, __ATOMIC_RELAXED);
+                isoPassBefore = isoPassAfter;
+            }
+#else
             secondaryIsoFilter(this, secondaryIsoSource);
             secondaryIsoAction(this, secondaryIsoSource, 0);
+#endif
         }
-        if (normalReady) {
+        if (normalReady && regsStillActive()) {
             uint64_t passBefore = normalBefore;
             for (uint32_t pass = 0; pass < 16u; ++pass) {
                 AppleUSBXHCI::ioInterrupt(nullptr, 0);
+                if (!regsStillActive()) break;
                 const uint64_t passAfter = readReg64LoHi(normal + 6);
-                if (!((passBefore ^ passAfter) & ~15ull) && !(normal[0] & 1u)) break;
+                const bool passMoved = ((passBefore ^ passAfter) & ~15ull) != 0ull;
+                if (passMoved) anyNormMoved = true;
+                if (!passMoved && !(normal[0] & 1u)) break;
                 __atomic_fetch_add(&gXhciDiag.secDrains, 1u, __ATOMIC_RELAXED);
                 passBefore = passAfter;
             }
         }
-        const uint64_t normalAfter = normalReady ? readReg64LoHi(normal + 6) : 0;
-        const uint64_t isoAfter = isoReady ? readReg64LoHi(iso + 6) : 0;
-        gXhciDiag.normAfter = normalAfter;
-        gXhciDiag.isoAfter = isoAfter;
-        if (((normalBefore ^ normalAfter) & ~15ull) || ((isoBefore ^ isoAfter) & ~15ull)) {
+        if (!regsStillActive()) return false;
+        const uint64_t normalAfter = normalReady ? readReg64LoHi(normal + 6) : normalBefore;
+        const uint64_t isoAfter = isoReady ? readReg64LoHi(iso + 6) : isoBefore;
+        __atomic_store_n(&gXhciDiag.normAfter, normalAfter, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.isoAfter, isoAfter, __ATOMIC_RELAXED);
+        const bool normDelta = anyNormMoved || (((normalBefore ^ normalAfter) & ~15ull) != 0ull);
+        const bool isoDelta = anyIsoMoved || (((isoBefore ^ isoAfter) & ~15ull) != 0ull);
+        if (normDelta) {
+            __atomic_fetch_add(&gXhciDiag.normProgress, 1u, __ATOMIC_RELAXED);
+        }
+        if (isoDelta) {
+            __atomic_fetch_add(&gXhciDiag.isoProgress, 1u, __ATOMIC_RELAXED);
+        }
+        if (normDelta || isoDelta) {
             __atomic_fetch_add(&gXhciDiag.secProgress, 1u, __ATOMIC_RELAXED);
-            if (((normalBefore ^ normalAfter) & ~15ull) && (normal[2] & 0xffffu) >= 1u) {
+            if (normDelta && (normal[2] & 0xffffu) == 1u) {
                 const uint64_t erst = readReg64LoHi(normal + 4) & ~63ull;
                 uint32_t seg[4];
                 if (readDmaWords(erst, seg)) {
                     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                     const uint32_t len = seg[2] & 0xffffu;
                     const uint64_t erdp = normalAfter & ~15ull;
-                    if (base && len >= 16u && len <= 4096u && erdp >= base && erdp - base < 16ull * len) {
+                    const uint64_t span = 16ull * len;
+                    if (base && !(base & 15ull) && len >= 16u && len <= 4096u &&
+                        base <= UINT64_MAX - (span - 1ull) && erdp >= base && erdp - base < span) {
                         const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
                         const uint64_t prev = normalBefore & ~15ull;
                         uint32_t steps = 1u;
@@ -956,17 +1056,19 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
                         if (prev >= base && prev - base < 16ull * len) {
                             const uint32_t prevIdx = static_cast<uint32_t>((prev - base) / 16u);
                             const uint32_t delta = (endIdx + len - prevIdx) % len;
-                            if (delta > 0u) {
-                                steps = delta > 16u ? 16u : delta;
-                                startIdx = (endIdx + len - steps) % len;
-                            }
+                            steps = (delta > 0u) ? (delta > 16u ? 16u : delta) : (len < 16u ? len : 16u);
+                            startIdx = (endIdx + len - steps) % len;
                         }
                         for (uint32_t s = 0; s < steps; ++s) {
                             const uint32_t idx = (startIdx + s) % len;
                             uint32_t ev[4];
                             if (!readDmaWords(base + 16ull * idx, ev)) continue;
-                            gLastIr1Idx = idx;
-                            memcpy(gLastIr1Event, ev, 16);
+                            if (gDiagSnapLock) {
+                                IOLockLock(gDiagSnapLock);
+                                gLastIr1Idx = idx;
+                                memcpy(gLastIr1Event, ev, 16);
+                                IOLockUnlock(gDiagSnapLock);
+                            }
                             const uint32_t evType = (ev[3] >> 10) & 63u;
                             const uint32_t cc = ev[2] >> 24;
                             if (evType == 32u && cc != 1u && cc != 13u && cc != 21u) {
@@ -990,8 +1092,12 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
                                     }
                                 }
                                 snap.count = ++gFailCount;
-                                gLastFail = snap;
-                                if (!gFirstFail.count) gFirstFail = snap;
+                                if (gDiagSnapLock) {
+                                    IOLockLock(gDiagSnapLock);
+                                    gLastFail = snap;
+                                    if (!gFirstFail.count) gFirstFail = snap;
+                                    IOLockUnlock(gDiagSnapLock);
+                                }
                             }
                         }
                     }
@@ -999,8 +1105,8 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
             }
         }
         // Stuck-EP0 snapshot (captures live USB 2.0 SETUP/DATA/STATUS TRBs when ir1 never advances).
-        const uint32_t curDbEp0 = gXhciDiag.dbEp0;
-        const uint32_t curProg = gXhciDiag.secProgress;
+        const uint32_t curDbEp0 = __atomic_load_n(&gXhciDiag.dbEp0, __ATOMIC_RELAXED);
+        const uint32_t curProg = __atomic_load_n(&gXhciDiag.normProgress, __ATOMIC_RELAXED);
         if (curDbEp0 && (curDbEp0 != gLastEp0Db || curProg != gLastEp0Prog)) {
             gLastEp0Db = curDbEp0;
             gLastEp0Prog = curProg;
@@ -1023,10 +1129,14 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
                 }
                 snap.count = curDbEp0;
                 snap.idx = curProg;
-                gStuckEp0 = snap;
+                if (gDiagSnapLock) {
+                    IOLockLock(gDiagSnapLock);
+                    gStuckEp0 = snap;
+                    IOLockUnlock(gDiagSnapLock);
+                }
             }
         }
-        return (((normalBefore ^ normalAfter) & ~15ull) != 0ull) || (((isoBefore ^ isoAfter) & ~15ull) != 0ull);
+        return normDelta || isoDelta;
     }
 #endif
 public:
@@ -1106,9 +1216,10 @@ public:
         if (result == kIOReturnSuccess) __atomic_store_n(&gXhciLastDbAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         if (!slot) __atomic_fetch_add(&gXhciDiag.dbCmd, 1u, __ATOMIC_RELAXED);
         else if ((target & 0xffu) == 1u) __atomic_fetch_add(&gXhciDiag.dbEp0, 1u, __ATOMIC_RELAXED);
-        gXhciDiag.dbLastSlot = slot;
-        gXhciDiag.dbLastTarget = target;
-        gXhciDiag.dbLastRc = static_cast<uint32_t>(result);
+        else __atomic_fetch_add(&gXhciDiag.dbNonEp0, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.dbLastSlot, slot, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.dbLastTarget, target, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciDiag.dbLastRc, static_cast<uint32_t>(result), __ATOMIC_RELAXED);
         return result;
     }
 #endif
@@ -1180,6 +1291,8 @@ namespace {
 bool bringUp() {
     stage(1);
     if (!gPhyMuxLock) gPhyMuxLock = IOLockAlloc();
+    if (!gDiagSnapLock) gDiagSnapLock = IOLockAlloc();
+    if (!gDiagSnapLock) {stage(-1); return false;}
     if (!mapRegion(gGcc, kGcc, 0x1f0000) || !mapRegion(gTcsrMap, kTcsr, 0x1000) || !mapRegion(gPhy, kPhy, 0x1000) ||
         !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); return false;}
     gScratch.va += (kQscratch & 0xfff) / 4;
@@ -1286,12 +1399,14 @@ void leaveRole(int role) {
     } else if (role == kRoleHost && gHostNub) {
         // A removed PCI controller's path: the family stops its devices and the controller.
         __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
+        closeDiag(kDiagTransitioning | kDiagHostClosed);
         gHostNub->terminate(kIOServiceSynchronous);
         gHostNub->PMstop();
         gHostNub->release();
         gHostNub = nullptr; gHost = nullptr;
         gHostPortsSeen = 0; gHostHubsSeen = 0; gHostDevsSeen = 0;
         QcomDwc3Nub::route(nullptr);
+        __atomic_fetch_and(&gDiagState, ~kDiagTransitioning, __ATOMIC_RELEASE);
     }
 }
 void waitXhciCnrClear() {
@@ -1362,6 +1477,7 @@ void setCoreRole(int role) {
     if (gCoreRole == role) return;
     if (role != kRoleDevice) qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
     __atomic_store_n(&gCoreTransitioning, 1u, __ATOMIC_RELEASE);
+    closeDiag(kDiagTransitioning | kDiagHostClosed);
     volatile uint32_t *gctl = gGlobals.va + 0x110 / 4;
     const uint32_t q = hostQuirksMask();
     const uint32_t id = gGlobals.va[0x120 / 4];
@@ -1417,6 +1533,7 @@ void setCoreRole(int role) {
     if (role == kRoleDevice) qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, true);
     __atomic_store_n(&gHostRoleActive, toHost, __ATOMIC_RELEASE);
     __atomic_store_n(&gCoreTransitioning, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_and(&gDiagState, ~kDiagTransitioning, __ATOMIC_RELEASE);
 }
 // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
 void followOrientation(bool hostMode) {
@@ -1586,8 +1703,13 @@ void enterHost() {
     }
     native_usb_stats[46] = (native_usb_stats[46] & 0xffff0000u) | (done ? 1u : 2u);
     OSSafeReleaseNULL(ranges); OSSafeReleaseNULL(range); OSSafeReleaseNULL(zero);
-    if (done) gHostNub = nub;
-    else if (nub) {QcomDwc3Nub::route(nullptr); nub->terminate(kIOServiceSynchronous); nub->PMstop(); nub->release();}
+    if (done) {
+        gHostNub = nub;
+        __atomic_fetch_and(&gDiagState, ~kDiagHostClosed, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
+        if (nub) {QcomDwc3Nub::route(nullptr); nub->terminate(kIOServiceSynchronous); nub->PMstop(); nub->release();}
+    }
 }
 void enterRole(int role) {
     if (role == kRoleNone) {
@@ -1716,8 +1838,9 @@ extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) 
     return ok ? 0 : -5;
 }
 extern "C" void qcom_dwc3_host_load(int result) {native_usb_stats[46] = (uint32_t)result << 16;}
-extern "C" bool qcom_dwc3_usb_host_attached(void) {
-    const bool canReadRegs = gGlobals.va != nullptr &&
+static bool usbHostAttachedGuarded(bool coreReadable) {
+    const bool canReadRegs = coreReadable &&
+                             gGlobals.va != nullptr &&
                              !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&
                              !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) &&
                              __atomic_load_n(&gCoreRole, __ATOMIC_ACQUIRE) == kRoleDevice &&
@@ -1732,6 +1855,10 @@ extern "C" bool qcom_dwc3_usb_host_attached(void) {
     }
     return qcom_dwc3_host_tracker_attached(&gUsbHostTracker, &gUcsi, canReadRegs,
                                            dcfg, dctl, dsts, dalepena);
+}
+extern "C" bool qcom_dwc3_usb_host_attached(void) {
+    DiagReaderGuard diagGuard;
+    return usbHostAttachedGuarded(diagGuard.coreReadable);
 }
 // The USB-C owner on the PMIC channel; the board's battery service owns the channel and its work loop, and calls these there.
 extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {
@@ -1877,12 +2004,20 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
         va_end(ap);
         if (n > 0) pos = (static_cast<size_t>(n) < cap - pos) ? pos + static_cast<size_t>(n) : cap - 1;
     };
-    const bool transitioning = __atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) != 0;
-    const bool hostActive = __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE);
+    DiagReaderGuard diagReaderGuard;
+    const bool transitioning = !diagReaderGuard.coreReadable ||
+                               (__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) != 0);
+    const bool hostActive = diagReaderGuard.hostReadable &&
+                            __atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE);
 #if defined(QCOM_DWC3_HAS_XHCI_INTR_HOOKS)
     const unsigned hookOn = 1u;
 #else
     const unsigned hookOn = 0u;
+#endif
+#if defined(QCOM_DWC3_HAS_XHCI_ISO_FILTER)
+    const unsigned isoFltHookOn = 1u;
+#else
+    const unsigned isoFltHookOn = 0u;
 #endif
     append("usb: stage=%d id=%x hw=%x/%x/%x gdsc=%x/%x smmu=%x rep=%x rails=%x vbus_ovr=%x irqs=%u pwr=%u/%u\n",
            (int)native_usb_stats[0], native_usb_stats[1], native_usb_stats[2], native_usb_stats[3], native_usb_stats[4],
@@ -1905,7 +2040,7 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
            __atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) ? 1u : 0u,
            __atomic_load_n(&gDpFourLane, __ATOMIC_ACQUIRE) ? 1u : 0u,
            __atomic_load_n(&gDpReverse, __ATOMIC_ACQUIRE) ? 1u : 0u,
-           qcom_dwc3_usb_host_attached() ? 1u : 0u);
+           usbHostAttachedGuarded(!transitioning) ? 1u : 0u);
     if (gGlobals.va && !transitioning) {
         append("dwc3: ver=%x type=%x gsbus=%x/%x gctl=%x gsts=%x guctl1=%x guctl=%x guctl2=%x guctl3=%x u2phy=%x u3pipe=%x lluctl=%x gfladj=%x ltssm=%x\n",
                gGlobals.va[0x1a0 / 4], gGlobals.va[0x1a4 / 4],
@@ -1929,10 +2064,33 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
                gSmmuIdr2, gSmmuTcr2);
     }
     append("sec: hook=%u att=%u mi1=%u polls=%u fast=%u drain=%u prog=%u skip=%u n_iman=%x n_erdp=%llx->%llx i_iman=%x i_erdp=%llx->%llx db=%u/%u last=%u/%x rc=%x\n",
-           hookOn, gXhciDiag.secAttached, gUsbMaxIntrs1 ? 1u : 0u, gXhciDiag.secPolls, gXhciDiag.secFastPolls, gXhciDiag.secDrains, gXhciDiag.secProgress, gXhciDiag.secSkip,
-           gXhciDiag.normIman, (unsigned long long)gXhciDiag.normBefore, (unsigned long long)gXhciDiag.normAfter,
-           gXhciDiag.isoIman, (unsigned long long)gXhciDiag.isoBefore, (unsigned long long)gXhciDiag.isoAfter,
-           gXhciDiag.dbCmd, gXhciDiag.dbEp0, gXhciDiag.dbLastSlot, gXhciDiag.dbLastTarget, gXhciDiag.dbLastRc);
+           hookOn,
+           __atomic_load_n(&gXhciDiag.secAttached, __ATOMIC_RELAXED),
+           gUsbMaxIntrs1 ? 1u : 0u,
+           __atomic_load_n(&gXhciDiag.secPolls, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.secFastPolls, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.secDrains, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.secProgress, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.secSkip, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.normIman, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gXhciDiag.normBefore, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gXhciDiag.normAfter, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoIman, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gXhciDiag.isoBefore, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gXhciDiag.isoAfter, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbCmd, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbEp0, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbLastSlot, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbLastTarget, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbLastRc, __ATOMIC_RELAXED));
+    append("iso: flt_hook=%u flt=%u/%u act=%u drain=%u prog=%u dbn=%u\n",
+           isoFltHookOn,
+           __atomic_load_n(&gXhciDiag.isoFilterCalls, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoFilterTrue, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoActionCalls, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoDrains, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoProgress, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.dbNonEp0, __ATOMIC_RELAXED));
     if (hostActive && !transitioning && gXhciRegs.va) {
         const uint32_t capLen = gXhciRegs.va[0] & 0xffu;
         const uint32_t hcs1 = gXhciRegs.va[1];
@@ -1940,9 +2098,10 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
         const uint32_t dboff = gXhciRegs.va[0x14 / 4] & ~3u;
         const uint32_t rtsoff = gXhciRegs.va[0x18 / 4] & ~0x1fu;
         const uint32_t maxIntrs = (hcs1 >> 8) & 0x7ffu;
-        append("xhci: cap=%x hcs1=%x(slots=%u,intrs=%u,ports=%u) hcc1=%x db=%x rts=%x dev=%u last=%x\n",
+        const uint32_t mfindex = (rtsoff >= 0x20u && rtsoff <= 0x8000u - 4u) ? (gXhciRegs.va[rtsoff / 4] & 0x3fffu) : 0xffffffffu;
+        append("xhci: cap=%x hcs1=%x(slots=%u,intrs=%u,ports=%u) hcc1=%x db=%x rts=%x mf=%x dev=%u last=%x\n",
                gXhciRegs.va[0], hcs1, hcs1 & 0xffu, maxIntrs, (hcs1 >> 24) & 0xffu,
-               hcc1, dboff, rtsoff, native_usb_stats[52], native_usb_stats[53]);
+               hcc1, dboff, rtsoff, mfindex, native_usb_stats[52], native_usb_stats[53]);
         if (capLen >= 0x20 && capLen <= 0x100 && !(capLen & 3u)) {
             const volatile uint32_t *op = gXhciRegs.va + capLen / 4;
             const uint64_t crcr = readReg64LoHi(op + 0x18 / 4);
@@ -1974,10 +2133,23 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
                 }
             }
         }
+        uint32_t lastIr1Idx = 0u;
+        uint32_t lastIr1Ev[4] = {};
+        XhciFailSnap preFail = {}, firstFail = {}, lastFail = {}, stuckEp0 = {};
+        if (gDiagSnapLock) {
+            IOLockLock(gDiagSnapLock);
+            lastIr1Idx = gLastIr1Idx;
+            memcpy(lastIr1Ev, gLastIr1Event, sizeof lastIr1Ev);
+            preFail = gPreFail;
+            firstFail = gFirstFail;
+            lastFail = gLastFail;
+            stuckEp0 = gStuckEp0;
+            IOLockUnlock(gDiagSnapLock);
+        }
         append("ev1: idx=%u type=%u slot=%u ep=%u cc=%u len=%u w=%x/%x/%x/%x\n",
-               gLastIr1Idx, (gLastIr1Event[3] >> 10) & 63u, gLastIr1Event[3] >> 24,
-               (gLastIr1Event[3] >> 16) & 31u, gLastIr1Event[2] >> 24, gLastIr1Event[2] & 0xffffffu,
-               gLastIr1Event[0], gLastIr1Event[1], gLastIr1Event[2], gLastIr1Event[3]);
+               lastIr1Idx, (lastIr1Ev[3] >> 10) & 63u, lastIr1Ev[3] >> 24,
+               (lastIr1Ev[3] >> 16) & 31u, lastIr1Ev[2] >> 24, lastIr1Ev[2] & 0xffffffu,
+               lastIr1Ev[0], lastIr1Ev[1], lastIr1Ev[2], lastIr1Ev[3]);
         auto appendFail = [&](const char *tag, const XhciFailSnap &f) {
             if (!f.count) return;
             append("%s: c=%u i=%u cc=%u l=%u p=%x/%x ev=%x/%x/%x/%x t0=%u:%x/%x/%x/%x t1=%u:%x/%x/%x/%x t2=%u:%x/%x/%x/%x sl=%u:%x/%x/%x/%x e0=%u:%x/%x/%x/%x\n",
@@ -1989,17 +2161,27 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
                    f.haveSlot, f.slot[0], f.slot[1], f.slot[2], f.slot[3],
                    f.haveEp0, f.ep0[0], f.ep0[1], f.ep0[2], f.ep0[3]);
         };
-        appendFail("pf1", gPreFail);
-        appendFail("ff1", gFirstFail);
-        if (gLastFail.count > 1u) appendFail("lf1", gLastFail);
-        appendFail("st1", gStuckEp0);
-        if (rtsoff >= 0x20 && rtsoff + 0x80u <= 0x8000u) {
+        appendFail("pf1", preFail);
+        appendFail("ff1", firstFail);
+        if (lastFail.count > 1u) appendFail("lf1", lastFail);
+        appendFail("st1", stuckEp0);
+        if (rtsoff >= 0x20u && rtsoff <= 0x8000u - 0x80u) {
             const volatile uint32_t *ir0 = gXhciRegs.va + (rtsoff + 0x20u) / 4;
             uint32_t ev0Idx = 0, ev0[4] = {};
             if (readRingLastEvent(ir0, ev0Idx, ev0)) {
                 append("ev0: idx=%u type=%u slot=%u cc=%u w=%x/%x/%x/%x\n",
                        ev0Idx, (ev0[3] >> 10) & 63u, ev0[3] >> 24, ev0[2] >> 24,
                        ev0[0], ev0[1], ev0[2], ev0[3]);
+            }
+            if (maxIntrs > 2u) {
+                const volatile uint32_t *ir2 = gXhciRegs.va + (rtsoff + 0x60u) / 4;
+                uint32_t ev2Idx = 0, ev2[4] = {};
+                if (readRingLastEvent(ir2, ev2Idx, ev2)) {
+                    append("ev2: idx=%u type=%u slot=%u ep=%u cc=%u len=%u w=%x/%x/%x/%x\n",
+                           ev2Idx, (ev2[3] >> 10) & 63u, ev2[3] >> 24,
+                           (ev2[3] >> 16) & 31u, ev2[2] >> 24, ev2[2] & 0xffffffu,
+                           ev2[0], ev2[1], ev2[2], ev2[3]);
+                }
             }
             if ((ir0[2] & 0xffffu) >= 1u) {
                 uint32_t seg[4];
