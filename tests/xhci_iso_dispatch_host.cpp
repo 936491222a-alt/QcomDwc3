@@ -97,15 +97,15 @@ struct FakeIsoRing {
         if (controllerUnavailable) {
             return true;  // 26C5035r returns true ONLY when unavailable
         }
-        // Clear IMAN.IP (clearInterruptPending)
-        if (!stickImanHigh) imanPending = false;
-
         // Simulate hardware posting an exact full-ring burst in the nanosecond race
         // between pre-filter ERDP snapshot and isochronousFilterInterrupt() entry.
         if (injectRaceFullWrapInFilter) {
             injectRaceFullWrapInFilter = false;
             postEvents(kRingLen);
         }
+
+        // Clear IMAN.IP (clearInterruptPending) upon filter entry
+        if (!stickImanHigh) imanPending = false;
 
         // Check ERDP.EHB (isEventPending)
         if ((erdp & kEhbBit) == 0ull) {
