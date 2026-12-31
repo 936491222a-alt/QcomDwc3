@@ -752,7 +752,7 @@ static void closeDiag(uint32_t flags) {
 }
 struct XhciDiagStats {
     volatile uint32_t secAttached, secPolls, secProgress, normProgress, secSkip, secFastPolls, secDrains;
-    volatile uint32_t isoFilterCalls, isoFilterTrue, isoActionCalls, isoProgress, isoDrains;
+    volatile uint32_t isoFilterCalls, isoFilterUnavail, isoActionCalls, isoProgress, isoDrains;
     volatile uint32_t normIman, isoIman;
     volatile uint64_t normBefore, normAfter, isoBefore, isoAfter;
     volatile uint32_t dbCmd, dbEp0, dbNonEp0, dbLastSlot, dbLastTarget;
@@ -815,14 +815,16 @@ static XhciFailSnap gFirstFail, gLastFail, gPreFail, gStuckEp0;
     if (readDmaWords(aligned + 32ull, snap.trb2)) snap.haveTrb2 = 1u;
 }
 static bool readRingLastEvent(const volatile uint32_t *ir, uint32_t &outIdx, uint32_t outEv[4]) {
-    if (!ir || (ir[2] & 0xffffu) != 1u) return false;
+    if (!ir) return false;
+    const uint32_t erstsz = ir[2] & 0xffffu;
+    if (erstsz != 1u) return false;
     const uint64_t erst = readReg64LoHi(ir + 4) & ~63ull;
     uint32_t seg[4];
     if (!readDmaWords(erst, seg)) return false;
     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
     const uint32_t len = seg[2] & 0xffffu;
     const uint64_t erdp = readReg64LoHi(ir + 6) & ~15ull;
-    if (!qcom_dwc3_ring_validate_single_seg(ir[2] & 0xffffu, base, len, erdp)) return false;
+    if (!qcom_dwc3_ring_validate_single_seg(erstsz, base, len, erdp)) return false;
     const uint32_t idx = qcom_dwc3_ring_last_event_index(base, len, erdp);
     if (!readDmaWords(base + 16ull * idx, outEv)) return false;
     outIdx = idx;
@@ -847,9 +849,9 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
             return false;
 #if defined(QCOM_DWC3_HAS_XHCI_ISO_FILTER)
         __atomic_fetch_add(&gXhciDiag.isoFilterCalls, 1u, __ATOMIC_RELAXED);
-        const bool pending = host->AppleUSBXHCI::isochronousFilterInterrupt(source);
-        if (pending) __atomic_fetch_add(&gXhciDiag.isoFilterTrue, 1u, __ATOMIC_RELAXED);
-        return pending;
+        const bool unavailable = host->AppleUSBXHCI::isochronousFilterInterrupt(source);
+        if (unavailable) __atomic_fetch_add(&gXhciDiag.isoFilterUnavail, 1u, __ATOMIC_RELAXED);
+        return unavailable;
 #else
         return false;
 #endif
@@ -914,14 +916,15 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         const uint32_t hcc1 = regs[0x10 / 4];
         const uint32_t maxSlots = regs[1] & 0xffu;
         const volatile uint32_t *op = (capLen >= 0x20u && capLen <= 0x100u && !(capLen & 3u)) ? (regs + capLen / 4) : nullptr;
-        if (normalReady && (normal[2] & 0xffffu) == 1u) {
+        const uint32_t normErstsz = normalReady ? (normal[2] & 0xffffu) : 0u;
+        if (normErstsz == 1u) {
             const uint64_t erst = readReg64LoHi(normal + 4) & ~63ull;
             uint32_t seg[4];
             if (readDmaWords(erst, seg)) {
                 const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                 const uint32_t len = seg[2] & 0xffffu;
                 const uint64_t erdp = normalBefore & ~15ull;
-                if (qcom_dwc3_ring_validate_single_seg(normal[2] & 0xffffu, base, len, erdp)) {
+                if (qcom_dwc3_ring_validate_single_seg(normErstsz, base, len, erdp)) {
                     const uint32_t curIdx = static_cast<uint32_t>((erdp - base) / 16u);
                     uint32_t pev[4];
                     if (readDmaWords(erdp, pev)) {
@@ -1014,14 +1017,15 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         }
         if (normDelta || isoDelta) {
             __atomic_fetch_add(&gXhciDiag.secProgress, 1u, __ATOMIC_RELAXED);
-            if (normDelta && (normal[2] & 0xffffu) == 1u) {
+            const uint32_t postNormErstsz = normDelta ? (normal[2] & 0xffffu) : 0u;
+            if (postNormErstsz == 1u) {
                 const uint64_t erst = readReg64LoHi(normal + 4) & ~63ull;
                 uint32_t seg[4];
                 if (readDmaWords(erst, seg)) {
                     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                     const uint32_t len = seg[2] & 0xffffu;
                     const uint64_t erdp = normalAfter & ~15ull;
-                    if (qcom_dwc3_ring_validate_single_seg(normal[2] & 0xffffu, base, len, erdp)) {
+                    if (qcom_dwc3_ring_validate_single_seg(postNormErstsz, base, len, erdp)) {
                         uint32_t startIdx = 0u, steps = 0u;
                         qcom_dwc3_ir1_scan_window(base, len, normalBefore & ~15ull, erdp, startIdx, steps);
                         for (uint32_t s = 0; s < steps; ++s) {
@@ -2051,10 +2055,10 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
            __atomic_load_n(&gXhciDiag.dbLastSlot, __ATOMIC_RELAXED),
            __atomic_load_n(&gXhciDiag.dbLastTarget, __ATOMIC_RELAXED),
            __atomic_load_n(&gXhciDiag.dbLastRc, __ATOMIC_RELAXED));
-    append("iso: flt_hook=%u flt=%u/%u act=%u drain=%u prog=%u dbn=%u\n",
+    append("iso: flt_hook=%u flt=%u(unavail=%u) act=%u drain=%u prog=%u dbn=%u\n",
            isoFltHookOn,
            __atomic_load_n(&gXhciDiag.isoFilterCalls, __ATOMIC_RELAXED),
-           __atomic_load_n(&gXhciDiag.isoFilterTrue, __ATOMIC_RELAXED),
+           __atomic_load_n(&gXhciDiag.isoFilterUnavail, __ATOMIC_RELAXED),
            __atomic_load_n(&gXhciDiag.isoActionCalls, __ATOMIC_RELAXED),
            __atomic_load_n(&gXhciDiag.isoDrains, __ATOMIC_RELAXED),
            __atomic_load_n(&gXhciDiag.isoProgress, __ATOMIC_RELAXED),
@@ -2151,13 +2155,14 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
                            ev2[0], ev2[1], ev2[2], ev2[3]);
                 }
             }
-            if ((ir0[2] & 0xffffu) == 1u) {
+            const uint32_t ir0Erstsz = ir0[2] & 0xffffu;
+            if (ir0Erstsz == 1u) {
                 uint32_t seg[4];
                 if (readDmaWords(readReg64LoHi(ir0 + 4) & ~63ull, seg)) {
                     const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
                     const uint32_t len = seg[2] & 0xffffu;
                     const uint64_t erdp = readReg64LoHi(ir0 + 6) & ~15ull;
-                    if (qcom_dwc3_ring_validate_single_seg(ir0[2] & 0xffffu, base, len, erdp)) {
+                    if (qcom_dwc3_ring_validate_single_seg(ir0Erstsz, base, len, erdp)) {
                         const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
                         uint32_t foundIdx[4] = {};
                         uint32_t foundEv[4][4] = {};

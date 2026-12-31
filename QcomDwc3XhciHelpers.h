@@ -90,18 +90,28 @@ struct QcomDwc3IsoDrainResult {
     bool anyMoved;
     bool anyWork;
     bool regsActive;
+    bool controllerUnavailable;
     uint32_t passes;
     uint64_t finalErdp;
 };
 
-// Bounded IR2 drain loop following IOKit IOFilterInterruptEventSource semantics:
-// - Calls AppleUSBXHCI::isochronousFilterInterrupt first; when it returns true,
-//   dispatches isochronousInterrupt(source, 1) (matching IOFilterInterruptEventSource numInts >= 1).
-// - Defensively also dispatches action(0) if filter moved ERDP while returning false.
-// - Preserves ERDP movement observed after filter separately from action so a single-pass
-//   A -> B -> A wraparound cannot mask progress.
-// - Allows at most 1 consecutive no-ERDP-move retry when wantAction or IMAN.IP is set
-//   (handles exact full-ring wraparound without spinning if IMAN.IP sticks).
+// Bounded IR2 drain loop grounded in the macOS 26C5035r AppleUSBXHCI binary contract:
+// - AppleUSBXHCI::isochronousFilterInterrupt(source) returns true ONLY when the controller
+//   is inactive or unavailable (_controllerState != 1), and returns false on ALL active
+//   paths (both idle and after draining IR2 events and setting _isoFlags bit 0 = scavenge).
+// - When polled on the workloop thread, ml_at_interrupt_context() == 0 so the filter does
+//   not call source->signalInterrupt() for normal completions; we must explicitly invoke
+//   AppleUSBXHCI::isochronousInterrupt(source, 0) to drain deferred/scavenge work.
+// - On active idle polls (_isoFlags == 0), isochronousInterrupt() is a ~15-instruction
+//   no-op (zero MMIO, zero locks). Invoking it on pass 0 whenever the controller is available
+//   ensures even a race-window exact full-ring wraparound (ERDP A -> A) or pre-existing
+//   _isoFlags is never stranded un-scavenged.
+// - Hardware pending state is tracked via ERDP.EHB (bit 3, matching
+//   AppleUSBXHCIInterrupter::isEventPending) and IMAN.IP (bit 0). Movement in filter and
+//   action is tracked separately so single-pass A -> B -> A wraparound cannot mask progress.
+// - Allows at most 1 consecutive no-ERDP-move retry when EHB/IMAN remains pending, and
+//   never keeps fast-polling pinned if controllerUnavailable or a status bit sticks high
+//   without clearing or moving ERDP.
 template <typename FilterFn, typename ActionFn, typename ReadErdpFn,
           typename ImanPendingFn, typename RegsActiveFn>
 static inline QcomDwc3IsoDrainResult qcom_dwc3_drain_iso_ring(uint64_t initialErdp,
@@ -117,33 +127,60 @@ static inline QcomDwc3IsoDrainResult qcom_dwc3_drain_iso_ring(uint64_t initialEr
     uint32_t passes = 0u;
     uint32_t consecutiveNoMove = 0u;
     for (uint32_t pass = 0u; pass < maxPasses; ++pass) {
-        const bool wantAction = filterFn();
-        if (!regsActiveFn()) return {anyMoved, anyWork || wantAction, false, passes, isoPassBefore};
+        if (!regsActiveFn()) {
+            return {anyMoved, anyWork, false, false, passes, isoPassBefore};
+        }
+        const bool ehbBefore = (isoPassBefore & 0x8ull) != 0ull;
+        const bool imanBefore = imanPendingFn();
+        const bool hwPendingBefore = ehbBefore || imanBefore;
+
+        const bool controllerUnavailable = filterFn();
+        if (!regsActiveFn()) {
+            return {anyMoved, anyWork, false, controllerUnavailable, passes, isoPassBefore};
+        }
+        if (controllerUnavailable) {
+            return {anyMoved, anyWork, true, true, passes, isoPassBefore};
+        }
+
         const uint64_t isoAfterFilter = readErdpFn();
         const bool movedInFilter = ((isoPassBefore ^ isoAfterFilter) & ~15ull) != 0ull;
+        const bool clearedEhbInFilter = ehbBefore && ((isoAfterFilter & 0x8ull) == 0ull);
+
         uint64_t isoPassAfter = isoAfterFilter;
         bool movedInAction = false;
-        if (wantAction || movedInFilter) {
-            actionFn(wantAction ? 1 : 0);
+        if (pass == 0u || hwPendingBefore || movedInFilter) {
+            actionFn(0);
             if (!regsActiveFn()) {
-                return {anyMoved || movedInFilter, true, false, passes, isoAfterFilter};
+                return {anyMoved || movedInFilter,
+                        anyWork || movedInFilter || clearedEhbInFilter,
+                        false,
+                        false,
+                        passes + (movedInFilter ? 1u : 0u),
+                        isoAfterFilter};
             }
             isoPassAfter = readErdpFn();
             movedInAction = ((isoAfterFilter ^ isoPassAfter) & ~15ull) != 0ull;
         }
+
         const bool passMoved = movedInFilter || movedInAction;
-        if (wantAction || passMoved) anyWork = true;
         if (passMoved) {
             anyMoved = true;
             ++passes;
             consecutiveNoMove = 0u;
-            isoPassBefore = isoPassAfter;
-            continue;
         }
-        const bool pending = wantAction || imanPendingFn();
+
+        const bool ehbAfter = (isoPassAfter & 0x8ull) != 0ull;
+        const bool imanAfter = imanPendingFn();
+        const bool hwPendingAfter = ehbAfter || imanAfter;
+        const bool clearedPending = clearedEhbInFilter || (hwPendingBefore && !hwPendingAfter);
+        if (passMoved || clearedPending) anyWork = true;
         isoPassBefore = isoPassAfter;
-        if (!pending || consecutiveNoMove >= 1u) break;
-        ++consecutiveNoMove;
+
+        if (!hwPendingAfter) break;
+        if (!passMoved) {
+            if (consecutiveNoMove >= 1u) break;
+            ++consecutiveNoMove;
+        }
     }
-    return {anyMoved, anyWork, true, passes, isoPassBefore};
+    return {anyMoved, anyWork, true, false, passes, isoPassBefore};
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host ASan+UBSan unit test for QcomDwc3 xHCI IR2 isochronous filter/action drain,
-// single-segment event-ring bounds/wraparound validation, and DiagGate concurrency.
+// Host ASan+UBSan unit test for QcomDwc3 xHCI IR2 isochronous filter/action drain
+// (modeled on the macOS 26C5035r AppleUSBXHCI binary contract), single-segment
+// event-ring bounds/wraparound validation, and DiagGate concurrency.
 // Build: clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread -I.. xhci_iso_dispatch_host.cpp && ./a.out
 #include "QcomDwc3XhciHelpers.h"
 #include <assert.h>
@@ -14,6 +15,7 @@ namespace {
 
 constexpr uint64_t kRingBase = 0x100000000ull;
 constexpr uint32_t kRingLen = 64u;
+constexpr uint64_t kEhbBit = 0x8ull;
 
 template <typename Pred>
 bool waitWithTimeoutMs(Pred &&pred, int timeoutMs = 2000) {
@@ -25,26 +27,52 @@ bool waitWithTimeoutMs(Pred &&pred, int timeoutMs = 2000) {
     return true;
 }
 
+// Faithful model of macOS 26C5035r AppleUSBXHCI IR2 filter/action contract:
+// - Hardware sets ERDP.EHB (bit 3) and IMAN.IP (bit 0) whenever pendingEvents > 0.
+// - isochronousFilterInterrupt(source):
+//     * Returns true ONLY when controllerUnavailable (isInactive() || _controllerState != 1).
+//     * Otherwise clears IMAN.IP, checks ERDP.EHB; if 0 returns false immediately.
+//     * Otherwise dequeues up to batchPerFilter events (advancing ERDP, clearing EHB if drained),
+//       sets isoFlags bit 0 (scavenge) and optionally bit 1 (deferred if deadlineHit),
+//       and ALWAYS returns false (since ml_at_interrupt_context() == 0 on workloop thread).
+// - isochronousInterrupt(source, count):
+//     * Ignores count.
+//     * If isoFlags & 2 (deferred): clears bit 1 and processes deferred events (advancing ERDP).
+//     * If isoFlags & 1 (scavenge): clears bit 0 and delivers queuedForScavenge completions.
+//     * If isoFlags == 0: fast no-op.
 struct FakeIsoRing {
     uint64_t erdp = kRingBase;
     uint32_t pendingEvents = 0u;
-    uint32_t batchPerFilter = 1u;
+    uint32_t batchPerFilter = 64u;
+    uint32_t isoFlags = 0u;  // bit 0 = scavenge, bit 1 = deferred
     uint32_t filterCalls = 0u;
     uint32_t actionCalls = 0u;
+    uint32_t actionScavenges = 0u;
     uint32_t completedEvents = 0u;
-    uint32_t queuedForAction = 0u;
+    uint32_t queuedForScavenge = 0u;
     std::vector<int> actionCounts;
     bool regsActive = true;
+    bool controllerUnavailable = false;
     bool imanPending = false;
-    bool clearImanOnEmptyFilter = true;
+    bool stickImanHigh = false;
+    bool stickEhbHigh = false;
+    bool injectRaceFullWrapInFilter = false;
+    bool simulateDeadlineDeferOnce = false;
+    uint32_t uncommittedErdpEvents = 0u;
+    uint32_t deferredEventsInAction = 0u;
+    uint32_t deactivateBeforePass = 0u;
     uint32_t deactivateAfterFilter = 0u;
     uint32_t deactivateAfterAction = 0u;
-    bool filterReturnsTrueWithoutMoving = false;
-    bool filterMovesWithoutReturningTrue = false;
-    uint32_t actionAdvanceExtra = 0u;
-    bool actionMovesErdp = false;
-    bool flipEhbBitOnIdle = false;
     uint32_t mmioReadsAfterInactive = 0u;
+    uint32_t regsActiveChecks = 0u;
+
+    void postEvents(uint32_t count) {
+        pendingEvents += count;
+        if (pendingEvents > 0u) {
+            erdp |= kEhbBit;
+            imanPending = true;
+        }
+    }
 
     void advanceErdp(uint32_t count) {
         const uint64_t curIdx = ((erdp & ~15ull) - kRingBase) / 16ull;
@@ -52,36 +80,93 @@ struct FakeIsoRing {
         erdp = (kRingBase + nextIdx * 16ull) | (erdp & 15ull);
     }
 
+    bool checkRegsActive() {
+        ++regsActiveChecks;
+        if (deactivateBeforePass && regsActiveChecks == deactivateBeforePass) {
+            regsActive = false;
+        }
+        return regsActive;
+    }
+
     bool filter() {
         ++filterCalls;
         if (deactivateAfterFilter && filterCalls == deactivateAfterFilter) {
             regsActive = false;
+            return false;
         }
-        if (filterReturnsTrueWithoutMoving) return true;
+        if (controllerUnavailable) {
+            return true;  // 26C5035r returns true ONLY when unavailable
+        }
+        // Clear IMAN.IP (clearInterruptPending)
+        if (!stickImanHigh) imanPending = false;
+
+        // Simulate hardware posting an exact full-ring burst in the nanosecond race
+        // between pre-filter ERDP snapshot and isochronousFilterInterrupt() entry.
+        if (injectRaceFullWrapInFilter) {
+            injectRaceFullWrapInFilter = false;
+            postEvents(kRingLen);
+        }
+
+        // Check ERDP.EHB (isEventPending)
+        if ((erdp & kEhbBit) == 0ull) {
+            return false;
+        }
         if (pendingEvents == 0u) {
-            if (flipEhbBitOnIdle) erdp ^= 0x8ull;
-            if (clearImanOnEmptyFilter) imanPending = false;
+            if (!stickEhbHigh) erdp &= ~kEhbBit;
             return false;
         }
         const uint32_t take = pendingEvents < batchPerFilter ? pendingEvents : batchPerFilter;
         pendingEvents -= take;
-        queuedForAction += take;
-        if (!actionMovesErdp) advanceErdp(take);
-        imanPending = (pendingEvents > 0u);
-        return !filterMovesWithoutReturningTrue;
+        queuedForScavenge += take;
+        isoFlags |= 1u;  // bit 0: scavenge
+        if (simulateDeadlineDeferOnce && pendingEvents > 0u) {
+            // Mirrors AppleUSBXHCIInterrupter::getNextEventInternal() when the 10 ms filter
+            // deadline expires before emptying the ring: ERDP is not written yet (EHB stays 1),
+            // and _isoFlags bit 1 (deferred) is set for isochronousInterrupt() to re-enter filter().
+            simulateDeadlineDeferOnce = false;
+            uncommittedErdpEvents += take;
+            isoFlags |= 2u;
+            erdp |= kEhbBit;
+            return false;
+        }
+        advanceErdp(take + uncommittedErdpEvents);
+        uncommittedErdpEvents = 0u;
+        if (deferredEventsInAction > 0u) {
+            isoFlags |= 2u;  // bit 1: deferred
+        }
+        if (pendingEvents == 0u && !stickEhbHigh) {
+            erdp &= ~kEhbBit;
+        } else {
+            erdp |= kEhbBit;
+            imanPending = true;
+        }
+        return false;  // 26C5035r ALWAYS returns false on active path
     }
 
     void action(int count) {
         ++actionCalls;
         actionCounts.push_back(count);
-        if (actionMovesErdp && queuedForAction > 0u) {
-            advanceErdp(queuedForAction);
+        if (controllerUnavailable) return;
+        if (isoFlags & 2u) {
+            isoFlags &= ~2u;
+            if (deferredEventsInAction > 0u) {
+                const uint32_t take = deferredEventsInAction;
+                deferredEventsInAction = 0u;
+                advanceErdp(take);
+                queuedForScavenge += take;
+                isoFlags |= 1u;
+            } else if (pendingEvents > 0u) {
+                // Real 26C5035r deferred path: isochronousInterrupt clears bit 1 and
+                // invokes this->isochronousFilterInterrupt(source) recursively.
+                (void)filter();
+            }
         }
-        if (actionAdvanceExtra > 0u) {
-            advanceErdp(actionAdvanceExtra);
+        if (isoFlags & 1u) {
+            isoFlags &= ~1u;
+            completedEvents += queuedForScavenge;
+            queuedForScavenge = 0u;
+            ++actionScavenges;
         }
-        completedEvents += queuedForAction;
-        queuedForAction = 0u;
         if (deactivateAfterAction && actionCalls == deactivateAfterAction) {
             regsActive = false;
         }
@@ -98,29 +183,74 @@ struct FakeIsoRing {
     }
 };
 
-void testIsoDrainEmptyAndEhbNoise() {
-    FakeIsoRing ring;
-    ring.flipEhbBitOnIdle = true;
+void testIsoDrainIdleAndUnavailable() {
+    // Idle active controller: 1 filter call (returns false), 1 fast no-op action(0),
+    // anyMoved=false, anyWork=false, controllerUnavailable=false -> timer relaxes to 4ms.
+    FakeIsoRing idle;
     const auto res = qcom_dwc3_drain_iso_ring(
-        ring.erdp,
-        [&]() { return ring.filter(); },
-        [&](int c) { ring.action(c); },
-        [&]() { return ring.readErdp(); },
-        [&]() { return ring.readImanPending(); },
-        [&]() { return ring.regsActive; });
+        idle.erdp,
+        [&]() { return idle.filter(); },
+        [&](int c) { idle.action(c); },
+        [&]() { return idle.readErdp(); },
+        [&]() { return idle.readImanPending(); },
+        [&]() { return idle.checkRegsActive(); });
     assert(!res.anyMoved);
     assert(!res.anyWork);
     assert(res.regsActive);
+    assert(!res.controllerUnavailable);
     assert(res.passes == 0u);
-    assert(ring.filterCalls == 1u);
-    assert(ring.actionCalls == 0u);
-    assert(ring.completedEvents == 0u);
+    assert(idle.filterCalls == 1u);
+    assert(idle.actionCalls == 1u);
+    assert(idle.actionCounts[0] == 0);
+    assert(idle.actionScavenges == 0u);
+    assert(idle.completedEvents == 0u);
+
+    // Controller unavailable (isInactive() || _controllerState != 1):
+    // filter() returns true -> abort immediately, 0 action calls, anyWork=false (no fast-poll spin!).
+    FakeIsoRing unavail;
+    unavail.controllerUnavailable = true;
+    unavail.postEvents(4u);
+    const auto ru = qcom_dwc3_drain_iso_ring(
+        unavail.erdp,
+        [&]() { return unavail.filter(); },
+        [&](int c) { unavail.action(c); },
+        [&]() { return unavail.readErdp(); },
+        [&]() { return unavail.readImanPending(); },
+        [&]() { return unavail.checkRegsActive(); });
+    assert(!ru.anyMoved);
+    assert(!ru.anyWork);
+    assert(ru.regsActive);
+    assert(ru.controllerUnavailable);
+    assert(ru.passes == 0u);
+    assert(unavail.filterCalls == 1u);
+    assert(unavail.actionCalls == 0u);
+    assert(unavail.completedEvents == 0u);
 }
 
 void testIsoDrainBatchesCapAndMultiPollContinuity() {
+    // Normal single-pass drain (filter drains all 7 events in 1 pass, clears EHB/IMAN, returns false).
+    FakeIsoRing burst;
+    burst.postEvents(7u);
+    burst.batchPerFilter = 64u;
+    const auto rb = qcom_dwc3_drain_iso_ring(
+        burst.erdp,
+        [&]() { return burst.filter(); },
+        [&](int c) { burst.action(c); },
+        [&]() { return burst.readErdp(); },
+        [&]() { return burst.readImanPending(); },
+        [&]() { return burst.checkRegsActive(); });
+    assert(rb.anyMoved && rb.anyWork && rb.regsActive && !rb.controllerUnavailable);
+    assert(rb.passes == 1u);
+    assert(burst.filterCalls == 1u);
+    assert(burst.actionCalls == 1u);
+    assert(burst.actionScavenges == 1u);
+    assert(burst.completedEvents == 7u);
+    assert((rb.finalErdp & ~15ull) == kRingBase + 16ull * 7u);
+
+    // Rate-limited per-pass batches (1 event/pass) up to maxPasses=16.
     for (uint32_t total : {1u, 7u, 16u}) {
         FakeIsoRing ring;
-        ring.pendingEvents = total;
+        ring.postEvents(total);
         ring.batchPerFilter = 1u;
         const auto res = qcom_dwc3_drain_iso_ring(
             ring.erdp,
@@ -128,21 +258,19 @@ void testIsoDrainBatchesCapAndMultiPollContinuity() {
             [&](int c) { ring.action(c); },
             [&]() { return ring.readErdp(); },
             [&]() { return ring.readImanPending(); },
-            [&]() { return ring.regsActive; });
-        assert(res.anyMoved);
-        assert(res.anyWork);
-        assert(res.regsActive);
+            [&]() { return ring.checkRegsActive(); });
+        assert(res.anyMoved && res.anyWork && res.regsActive && !res.controllerUnavailable);
         assert(res.passes == total);
         assert(ring.completedEvents == total);
         assert(ring.actionCalls == total);
-        for (int c : ring.actionCounts) assert(c == 1);
-        assert(ring.filterCalls == (total < 16u ? total + 1u : 16u));
-        assert(res.finalErdp == kRingBase + 16ull * (total % kRingLen));
+        assert(ring.filterCalls == total);
+        for (int c : ring.actionCounts) assert(c == 0);
+        assert((res.finalErdp & ~15ull) == kRingBase + 16ull * (total % kRingLen));
     }
 
-    // 25 pending events: poll 1 drains 16, poll 2 drains remaining 9 (continuous multi-poll drain).
+    // 25 pending events at 1/pass: poll 1 drains 16, poll 2 drains remaining 9 (multi-poll continuity).
     FakeIsoRing multi;
-    multi.pendingEvents = 25u;
+    multi.postEvents(25u);
     multi.batchPerFilter = 1u;
     const auto p1 = qcom_dwc3_drain_iso_ring(
         multi.erdp,
@@ -150,8 +278,8 @@ void testIsoDrainBatchesCapAndMultiPollContinuity() {
         [&](int c) { multi.action(c); },
         [&]() { return multi.readErdp(); },
         [&]() { return multi.readImanPending(); },
-        [&]() { return multi.regsActive; });
-    assert(p1.anyMoved && p1.regsActive && p1.passes == 16u);
+        [&]() { return multi.checkRegsActive(); });
+    assert(p1.anyMoved && p1.anyWork && p1.regsActive && p1.passes == 16u);
     assert(multi.completedEvents == 16u && multi.pendingEvents == 9u);
 
     const auto p2 = qcom_dwc3_drain_iso_ring(
@@ -160,134 +288,189 @@ void testIsoDrainBatchesCapAndMultiPollContinuity() {
         [&](int c) { multi.action(c); },
         [&]() { return multi.readErdp(); },
         [&]() { return multi.readImanPending(); },
-        [&]() { return multi.regsActive; });
-    assert(p2.anyMoved && p2.regsActive && p2.passes == 9u);
+        [&]() { return multi.checkRegsActive(); });
+    assert(p2.anyMoved && p2.anyWork && p2.regsActive && p2.passes == 9u);
     assert(multi.completedEvents == 25u && multi.pendingEvents == 0u);
 }
 
 void testLegacyFallbackNegativeControl() {
     // True pre-fix fallback path (#else of QCOM_DWC3_HAS_XHCI_ISO_FILTER):
     // secondaryIsoFilter() returns false without calling AppleUSBXHCI::isochronousFilterInterrupt,
-    // then secondaryIsoAction(source, 0) runs once. Because the filter never drained hardware TRBs
-    // into the action queue, ERDP stays fixed and 0 completions are delivered.
+    // then secondaryIsoAction(source, 0) runs once. Because _isoFlags stays 0 and ERDP never moves,
+    // 0 completions are delivered (reproducing MAC-007 0-frame stall).
     FakeIsoRing ring;
-    ring.pendingEvents = 8u;
+    ring.postEvents(8u);
     const uint64_t erdpBefore = ring.erdp;
-    const bool stubFilterResult = false;
-    (void)stubFilterResult;
     ring.action(0);
-    assert(ring.actionCalls == 1u);
-    assert(ring.actionCounts.size() == 1u && ring.actionCounts[0] == 0);
+    assert(ring.actionCalls == 1u && ring.actionCounts[0] == 0);
+    assert(ring.actionScavenges == 0u);
     assert(ring.erdp == erdpBefore);
     assert(ring.completedEvents == 0u);
     assert(ring.pendingEvents == 8u);
 }
 
-void testSinglePassWraparoundAndImanPendingBoundedRetry() {
-    // Case A: Single pass A -> B -> A (filter advances 32, action advances remaining 32 back to A).
-    // Must preserve movedInFilter=true so passMoved is NOT masked by net-zero delta.
+void testWraparoundAndStuckStatusGuards() {
+    // Case A: Exact full-ring wraparound in a single filter call (64 events, A -> A, EHB 1 -> 0).
+    // Filter returns false and ERDP address equals initialErdp, yet action(0) MUST still run,
+    // scavenge all 64 events, and report anyWork=true!
+    FakeIsoRing exactWrap;
+    exactWrap.postEvents(kRingLen);
+    exactWrap.batchPerFilter = kRingLen;
+    const auto resExact = qcom_dwc3_drain_iso_ring(
+        exactWrap.erdp,
+        [&]() { return exactWrap.filter(); },
+        [&](int c) { exactWrap.action(c); },
+        [&]() { return exactWrap.readErdp(); },
+        [&]() { return exactWrap.readImanPending(); },
+        [&]() { return exactWrap.checkRegsActive(); });
+    assert(!resExact.anyMoved);
+    assert(resExact.anyWork);
+    assert(resExact.regsActive && !resExact.controllerUnavailable);
+    assert(exactWrap.completedEvents == kRingLen);
+    assert(exactWrap.pendingEvents == 0u);
+    assert(exactWrap.filterCalls == 1u);
+    assert(exactWrap.actionCalls == 1u);
+    assert(exactWrap.actionScavenges == 1u);
+    assert((exactWrap.erdp & ~15ull) == kRingBase);
+
+    // Case B: Full-ring wraparound (64 events, A -> A) with 3 more events still pending (67 total).
+    // Bounded no-move retry re-enters filter and drains the remaining 3 events in pass 1.
+    FakeIsoRing fullPlus;
+    fullPlus.postEvents(kRingLen + 3u);
+    fullPlus.batchPerFilter = kRingLen;
+    const auto resFullPlus = qcom_dwc3_drain_iso_ring(
+        fullPlus.erdp,
+        [&]() { return fullPlus.filter(); },
+        [&](int c) { fullPlus.action(c); },
+        [&]() { return fullPlus.readErdp(); },
+        [&]() { return fullPlus.readImanPending(); },
+        [&]() { return fullPlus.checkRegsActive(); });
+    assert(resFullPlus.anyMoved && resFullPlus.anyWork && resFullPlus.regsActive);
+    assert(fullPlus.completedEvents == kRingLen + 3u);
+    assert(fullPlus.pendingEvents == 0u);
+    assert(fullPlus.filterCalls == 2u);
+    assert(fullPlus.actionCalls == 2u);
+
+    // Case C: Single-pass A -> B -> A wraparound (filter advances 32 + sets deferred bit 1,
+    // action drains remaining 32 back to A + scavenges). Must preserve movedInFilter=true.
     FakeIsoRing wrapAB;
-    wrapAB.pendingEvents = 32u;
+    wrapAB.postEvents(32u);
     wrapAB.batchPerFilter = 32u;
-    wrapAB.actionAdvanceExtra = 32u;
+    wrapAB.deferredEventsInAction = 32u;
     const auto resAB = qcom_dwc3_drain_iso_ring(
         wrapAB.erdp,
         [&]() { return wrapAB.filter(); },
         [&](int c) { wrapAB.action(c); },
         [&]() { return wrapAB.readErdp(); },
         [&]() { return wrapAB.readImanPending(); },
-        [&]() { return wrapAB.regsActive; });
-    assert(resAB.anyMoved);
-    assert(resAB.anyWork);
+        [&]() { return wrapAB.checkRegsActive(); });
+    assert(resAB.anyMoved && resAB.anyWork && resAB.regsActive);
     assert(resAB.passes == 1u);
-    assert(wrapAB.erdp == kRingBase);
-    assert(wrapAB.completedEvents == 32u);
-    assert(wrapAB.actionCalls == 1u && wrapAB.actionCounts[0] == 1);
+    assert((wrapAB.erdp & ~15ull) == kRingBase);
+    assert(wrapAB.completedEvents == 64u);
+    assert(wrapAB.actionCalls == 1u && wrapAB.actionScavenges == 1u);
 
-    // Case B: Filter consumes full ring (64 events, A -> A) returning true while 3 more events remain.
-    // Bounded no-move retry re-enters filter and drains the remaining 3 events cleanly.
-    FakeIsoRing fullWrap;
-    fullWrap.pendingEvents = 67u;
-    fullWrap.batchPerFilter = 64u;
-    const auto resFull = qcom_dwc3_drain_iso_ring(
-        fullWrap.erdp,
-        [&]() { return fullWrap.filter(); },
-        [&](int c) { fullWrap.action(c); },
-        [&]() { return fullWrap.readErdp(); },
-        [&]() { return fullWrap.readImanPending(); },
-        [&]() { return fullWrap.regsActive; });
-    assert(resFull.anyMoved);
-    assert(resFull.anyWork);
-    assert(fullWrap.completedEvents == 67u);
-    assert(fullWrap.pendingEvents == 0u);
-    assert(fullWrap.actionCalls == 2u);
+    // Case D: Race-window exact full-ring wraparound (EHB=0/IMAN=0 before pass 0, then 64 events
+    // arrive right before filter() runs and wrap A -> A). Pass 0 unconditional action(0) still scavenges all 64!
+    FakeIsoRing raceWrap;
+    raceWrap.injectRaceFullWrapInFilter = true;
+    const auto resRace = qcom_dwc3_drain_iso_ring(
+        raceWrap.erdp,
+        [&]() { return raceWrap.filter(); },
+        [&](int c) { raceWrap.action(c); },
+        [&]() { return raceWrap.readErdp(); },
+        [&]() { return raceWrap.readImanPending(); },
+        [&]() { return raceWrap.checkRegsActive(); });
+    assert(resRace.regsActive && !resRace.controllerUnavailable);
+    assert(raceWrap.completedEvents == kRingLen);
+    assert(raceWrap.actionCalls == 1u && raceWrap.actionScavenges == 1u);
 
-    // Case C: Stuck-high IMAN.IP with zero ERDP movement and filter returning false.
-    // Must perform at most 1 bounded retry (2 filter calls total, 0 action calls) and exit without spinning.
+    // Case E: Stuck-high IMAN.IP with zero pending events and zero ERDP movement.
+    // Bounded to at most 1 retry (2 passes total) and reports anyWork=false (no fast-poll spin!).
     FakeIsoRing stuckIman;
     stuckIman.imanPending = true;
-    stuckIman.clearImanOnEmptyFilter = false;
-    const auto resStuck = qcom_dwc3_drain_iso_ring(
+    stuckIman.stickImanHigh = true;
+    const auto resStuckIman = qcom_dwc3_drain_iso_ring(
         stuckIman.erdp,
         [&]() { return stuckIman.filter(); },
         [&](int c) { stuckIman.action(c); },
         [&]() { return stuckIman.readErdp(); },
         [&]() { return stuckIman.readImanPending(); },
-        [&]() { return stuckIman.regsActive; });
-    assert(!resStuck.anyMoved);
-    assert(!resStuck.anyWork);
-    assert(resStuck.passes == 0u);
+        [&]() { return stuckIman.checkRegsActive(); });
+    assert(!resStuckIman.anyMoved);
+    assert(!resStuckIman.anyWork);
+    assert(resStuckIman.regsActive);
+    assert(resStuckIman.passes == 0u);
     assert(stuckIman.filterCalls == 2u);
-    assert(stuckIman.actionCalls == 0u);
+    assert(stuckIman.actionCalls == 2u);
+    assert(stuckIman.actionScavenges == 0u);
 
-    // Case D: Filter returns true without moving ERDP (bounded retry caps at 2 passes, never spins 16).
-    FakeIsoRing noMoveTrue;
-    noMoveTrue.filterReturnsTrueWithoutMoving = true;
-    const auto resTrue = qcom_dwc3_drain_iso_ring(
-        noMoveTrue.erdp,
-        [&]() { return noMoveTrue.filter(); },
-        [&](int c) { noMoveTrue.action(c); },
-        [&]() { return noMoveTrue.readErdp(); },
-        [&]() { return noMoveTrue.readImanPending(); },
-        [&]() { return noMoveTrue.regsActive; });
-    assert(!resTrue.anyMoved);
-    assert(resTrue.anyWork);
-    assert(noMoveTrue.filterCalls == 2u);
-    assert(noMoveTrue.actionCalls == 2u);
-    assert(noMoveTrue.actionCounts[0] == 1 && noMoveTrue.actionCounts[1] == 1);
+    // Case F: Stuck-high ERDP.EHB with zero events and zero ERDP movement.
+    // Bounded to 2 passes total and reports anyWork=false (no fast-poll spin!).
+    FakeIsoRing stuckEhb;
+    stuckEhb.erdp |= kEhbBit;
+    stuckEhb.stickEhbHigh = true;
+    const auto resStuckEhb = qcom_dwc3_drain_iso_ring(
+        stuckEhb.erdp,
+        [&]() { return stuckEhb.filter(); },
+        [&](int c) { stuckEhb.action(c); },
+        [&]() { return stuckEhb.readErdp(); },
+        [&]() { return stuckEhb.readImanPending(); },
+        [&]() { return stuckEhb.checkRegsActive(); });
+    assert(!resStuckEhb.anyMoved);
+    assert(!resStuckEhb.anyWork);
+    assert(resStuckEhb.regsActive);
+    assert(stuckEhb.filterCalls == 2u);
+    assert(stuckEhb.actionCalls == 2u);
+    assert(stuckEhb.actionScavenges == 0u);
 
-    // Case E: Defensive fallback — filter moves ERDP while returning false -> action runs with count=0.
-    FakeIsoRing moveOnly;
-    moveOnly.pendingEvents = 3u;
-    moveOnly.filterMovesWithoutReturningTrue = true;
-    const auto resMove = qcom_dwc3_drain_iso_ring(
-        moveOnly.erdp,
-        [&]() { return moveOnly.filter(); },
-        [&](int c) { moveOnly.action(c); },
-        [&]() { return moveOnly.readErdp(); },
-        [&]() { return moveOnly.readImanPending(); },
-        [&]() { return moveOnly.regsActive; });
-    assert(resMove.anyMoved && resMove.passes == 3u && moveOnly.completedEvents == 3u);
-    for (int c : moveOnly.actionCounts) assert(c == 0);
-
-    // Case F: Action itself advances ERDP after filter signals true.
-    FakeIsoRing actMove;
-    actMove.pendingEvents = 4u;
-    actMove.actionMovesErdp = true;
-    const auto resAct = qcom_dwc3_drain_iso_ring(
-        actMove.erdp,
-        [&]() { return actMove.filter(); },
-        [&](int c) { actMove.action(c); },
-        [&]() { return actMove.readErdp(); },
-        [&]() { return actMove.readImanPending(); },
-        [&]() { return actMove.regsActive; });
-    assert(resAct.anyMoved && resAct.passes == 4u && actMove.completedEvents == 4u);
-    for (int c : actMove.actionCounts) assert(c == 1);
+    // Case G: Real 26C5035r 10ms filter-deadline deferred path:
+    // Pass 0 filter consumes 8 events without updating ERDP yet (EHB stays 1, isoFlags |= 2).
+    // action(0) clears bit 1, re-enters filter() which drains remaining 4 events, advances ERDP
+    // and clears EHB, then scavenges all 12 events in a single outer pass!
+    FakeIsoRing deferPath;
+    deferPath.postEvents(12u);
+    deferPath.batchPerFilter = 8u;
+    deferPath.simulateDeadlineDeferOnce = true;
+    const auto resDefer = qcom_dwc3_drain_iso_ring(
+        deferPath.erdp,
+        [&]() { return deferPath.filter(); },
+        [&](int c) { deferPath.action(c); },
+        [&]() { return deferPath.readErdp(); },
+        [&]() { return deferPath.readImanPending(); },
+        [&]() { return deferPath.checkRegsActive(); });
+    assert(resDefer.anyMoved && resDefer.anyWork && resDefer.regsActive && !resDefer.controllerUnavailable);
+    assert(resDefer.passes == 1u);
+    assert(deferPath.completedEvents == 12u);
+    assert(deferPath.pendingEvents == 0u);
+    assert(deferPath.filterCalls == 2u);
+    assert(deferPath.actionCalls == 1u);
+    assert(deferPath.actionScavenges == 1u);
+    assert((resDefer.finalErdp & ~15ull) == kRingBase + 16ull * 12u);
+    assert((resDefer.finalErdp & kEhbBit) == 0ull);
 }
 
 void testIsoDrainTeardownAbortsBeforeMmio() {
+    // Teardown before pass 0 begins: 0 filter calls, 0 action calls, 0 MMIO reads.
+    FakeIsoRing tearStart;
+    tearStart.postEvents(5u);
+    tearStart.deactivateBeforePass = 1u;
+    const auto rs = qcom_dwc3_drain_iso_ring(
+        tearStart.erdp,
+        [&]() { return tearStart.filter(); },
+        [&](int c) { tearStart.action(c); },
+        [&]() { return tearStart.readErdp(); },
+        [&]() { return tearStart.readImanPending(); },
+        [&]() { return tearStart.checkRegsActive(); });
+    assert(!rs.regsActive);
+    assert(tearStart.filterCalls == 0u);
+    assert(tearStart.actionCalls == 0u);
+    assert(tearStart.mmioReadsAfterInactive == 0u);
+
+    // Teardown during filter on pass 1: aborts immediately before post-filter MMIO or action.
     FakeIsoRing tearFilter;
-    tearFilter.pendingEvents = 5u;
+    tearFilter.postEvents(5u);
+    tearFilter.batchPerFilter = 1u;
     tearFilter.deactivateAfterFilter = 2u;
     const auto rf = qcom_dwc3_drain_iso_ring(
         tearFilter.erdp,
@@ -295,7 +478,7 @@ void testIsoDrainTeardownAbortsBeforeMmio() {
         [&](int c) { tearFilter.action(c); },
         [&]() { return tearFilter.readErdp(); },
         [&]() { return tearFilter.readImanPending(); },
-        [&]() { return tearFilter.regsActive; });
+        [&]() { return tearFilter.checkRegsActive(); });
     assert(rf.anyMoved);
     assert(!rf.regsActive);
     assert(rf.passes == 1u);
@@ -303,8 +486,10 @@ void testIsoDrainTeardownAbortsBeforeMmio() {
     assert(tearFilter.actionCalls == 1u);
     assert(tearFilter.mmioReadsAfterInactive == 0u);
 
+    // Teardown during action on pass 0: preserves movedInFilter & passes, 0 MMIO reads after inactive.
     FakeIsoRing tearAction;
-    tearAction.pendingEvents = 5u;
+    tearAction.postEvents(5u);
+    tearAction.batchPerFilter = 1u;
     tearAction.deactivateAfterAction = 1u;
     const auto ra = qcom_dwc3_drain_iso_ring(
         tearAction.erdp,
@@ -312,9 +497,11 @@ void testIsoDrainTeardownAbortsBeforeMmio() {
         [&](int c) { tearAction.action(c); },
         [&]() { return tearAction.readErdp(); },
         [&]() { return tearAction.readImanPending(); },
-        [&]() { return tearAction.regsActive; });
+        [&]() { return tearAction.checkRegsActive(); });
     assert(ra.anyMoved);
+    assert(ra.anyWork);
     assert(!ra.regsActive);
+    assert(ra.passes == 1u);
     assert(tearAction.filterCalls == 1u);
     assert(tearAction.actionCalls == 1u);
     assert(tearAction.mmioReadsAfterInactive == 0u);
@@ -456,10 +643,10 @@ void testDiagGateLifecycleAndConcurrency() {
 }  // namespace
 
 int main() {
-    testIsoDrainEmptyAndEhbNoise();
+    testIsoDrainIdleAndUnavailable();
     testIsoDrainBatchesCapAndMultiPollContinuity();
     testLegacyFallbackNegativeControl();
-    testSinglePassWraparoundAndImanPendingBoundedRetry();
+    testWraparoundAndStuckStatusGuards();
     testIsoDrainTeardownAbortsBeforeMmio();
     testRingValidationAndIr1ScanWindow();
     testDiagGateLifecycleAndConcurrency();
