@@ -5,6 +5,51 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct QcomDwc3IrqGate {
+    static constexpr uint32_t kClosed = 1u << 31;
+    static constexpr uint32_t kInFlightMask = 0x7fffffffu;
+
+    volatile uint32_t state = kClosed;
+
+    struct EnterGuard {
+        QcomDwc3IrqGate *gate = nullptr;
+        bool entered = false;
+
+        explicit EnterGuard(QcomDwc3IrqGate &g) : gate(&g) {
+            uint32_t cur = __atomic_load_n(&gate->state, __ATOMIC_ACQUIRE);
+            for (;;) {
+                if ((cur & kClosed) || ((cur & kInFlightMask) >= kInFlightMask)) return;
+                if (__atomic_compare_exchange_n(&gate->state, &cur, cur + 1u, true,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    entered = true;
+                    return;
+                }
+            }
+        }
+        EnterGuard(const EnterGuard &) = delete;
+        EnterGuard &operator=(const EnterGuard &) = delete;
+        ~EnterGuard() {
+            if (entered && gate) __atomic_fetch_sub(&gate->state, 1u, __ATOMIC_RELEASE);
+        }
+    };
+
+    template <typename WaitFn>
+    void close(WaitFn &&waitFn) {
+        __atomic_fetch_or(&state, kClosed, __ATOMIC_ACQ_REL);
+        while ((__atomic_load_n(&state, __ATOMIC_ACQUIRE) & kInFlightMask) != 0u) {
+            waitFn();
+        }
+    }
+
+    void open() {
+        __atomic_fetch_and(&state, ~kClosed, __ATOMIC_RELEASE);
+    }
+
+    bool isClosed() const {
+        return (__atomic_load_n(&state, __ATOMIC_ACQUIRE) & kClosed) != 0u;
+    }
+};
+
 struct QcomDwc3DiagGate {
     static constexpr uint32_t kTransitioning = 1u << 31;
     static constexpr uint32_t kHostClosed = 1u << 30;
@@ -95,6 +140,13 @@ struct QcomDwc3IsoDrainResult {
     uint64_t finalErdp;
 };
 
+// Callers must stop touching the controller for the remainder of the poll
+// whenever either MMIO/role became inactive OR AppleUSBXHCI reported
+// controllerUnavailable (_controllerState != 1).
+static inline bool qcom_dwc3_service_secondary_should_continue(const QcomDwc3IsoDrainResult &r) {
+    return r.regsActive && !r.controllerUnavailable;
+}
+
 // Bounded IR2 drain loop grounded in the macOS 26C5035r AppleUSBXHCI binary contract:
 // - AppleUSBXHCI::isochronousFilterInterrupt(source) returns true ONLY when the controller
 //   is inactive or unavailable (_controllerState != 1), and returns false on ALL active
@@ -109,6 +161,9 @@ struct QcomDwc3IsoDrainResult {
 // - Hardware pending state is tracked via ERDP.EHB (bit 3, matching
 //   AppleUSBXHCIInterrupter::isEventPending) and IMAN.IP (bit 0). Movement in filter and
 //   action is tracked separately so single-pass A -> B -> A wraparound cannot mask progress.
+//   Note on anyWork semantics: anyWork reports observable hardware progress (ERDP delta or
+//   pending bit cleared). On a race-window exact full-ring burst where pre/post EHB and IMAN
+//   are both 0, pass 0 still invokes actionFn(0) to complete scavenge even if anyWork stays false.
 // - Allows at most 1 consecutive no-ERDP-move retry when EHB/IMAN remains pending, and
 //   never keeps fast-polling pinned if controllerUnavailable or a status bit sticks high
 //   without clearing or moving ERDP.

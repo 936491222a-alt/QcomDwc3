@@ -598,6 +598,7 @@ bool smmuIdentity() {
 // host have a nub each and share the one line: it goes to the nub of the role the core is in.
 class QcomDwc3Nub;
 static QcomDwc3Nub *volatile gActiveNub;
+static QcomDwc3IrqGate gIrqRouteGate;
 static bool gLineAttached;
 static QcomDwc3HostTracker gUsbHostTracker = {1u, 0u, 0u, 0u, 0u, 0u};
 static void observeDeviceIrq(QcomDwc3Nub *nub);
@@ -606,20 +607,42 @@ class QcomDwc3Nub : public IOService {
     IOInterruptAction action = nullptr;
     OSObject *target = nullptr;
     void *refcon = nullptr;
-    bool enabled = false;
+    volatile bool enabled = false;
+    QcomDwc3IrqGate irqGate;
+    static void waitIrqDrain() {
+        __asm__ volatile("yield" ::: "memory");
+    }
     static void primary(void *) {
-        QcomDwc3Nub *self = gActiveNub;
+        QcomDwc3IrqGate::EnterGuard routeGuard(gIrqRouteGate);
         native_usb_stats[11] = native_usb_stats[11] + 1;
-        if (self && self->action) self->action(self->target, self->refcon, self, 0);
+        if (!routeGuard.entered) return;
+        QcomDwc3Nub *self = __atomic_load_n(&gActiveNub, __ATOMIC_ACQUIRE);
+        if (!self) return;
+        {
+            QcomDwc3IrqGate::EnterGuard nubGuard(self->irqGate);
+            if (nubGuard.entered) {
+                IOInterruptAction fn = __atomic_load_n(&self->action, __ATOMIC_ACQUIRE);
+                OSObject *tgt = __atomic_load_n(&self->target, __ATOMIC_ACQUIRE);
+                void *rc = __atomic_load_n(&self->refcon, __ATOMIC_ACQUIRE);
+                if (fn) fn(tgt, rc, self, 0);
+            }
+        }
         observeDeviceIrq(self);
     }
-    void unmask() {if (gActiveNub == this) armcpu_spi_mask(kIrq, !enabled);}
+    void unmask() {
+        if (__atomic_load_n(&gActiveNub, __ATOMIC_ACQUIRE) == this) {
+            armcpu_spi_mask(kIrq, !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE));
+        }
+    }
 public:
     static void route(QcomDwc3Nub *nub) {
         armcpu_spi_mask(kIrq, true);
-        gActiveNub = nub;
-        __asm__ volatile("dmb ish" ::: "memory");
-        if (nub) nub->unmask();
+        gIrqRouteGate.close(waitIrqDrain);
+        __atomic_store_n(&gActiveNub, nub, __ATOMIC_RELEASE);
+        if (nub) {
+            gIrqRouteGate.open();
+            nub->unmask();
+        }
     }
     IOReturn getInterruptType(int source, int *type) override {
         if (source != 0 || !type) return kIOReturnNoInterrupt;
@@ -628,11 +651,20 @@ public:
     }
     IOReturn registerInterrupt(int source, OSObject *owner, IOInterruptAction handler, void *context) override {
         if (source != 0 || !handler) return kIOReturnNoInterrupt;
-        if (action) return kIOReturnNoResources;
-        target = owner; refcon = context; action = handler; enabled = false;
-        __asm__ volatile("dmb ish" ::: "memory");
+        if (__atomic_load_n(&action, __ATOMIC_ACQUIRE)) return kIOReturnNoResources;
+        __atomic_store_n(&target, owner, __ATOMIC_RELEASE);
+        __atomic_store_n(&refcon, context, __ATOMIC_RELEASE);
+        __atomic_store_n(&action, handler, __ATOMIC_RELEASE);
+        __atomic_store_n(&enabled, false, __ATOMIC_RELEASE);
+        irqGate.open();
         if (!gLineAttached) {
-            if (armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {action = nullptr; return kIOReturnNoResources;}
+            if (armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {
+                irqGate.close(waitIrqDrain);
+                __atomic_store_n(&action, static_cast<IOInterruptAction>(nullptr), __ATOMIC_RELEASE);
+                __atomic_store_n(&target, static_cast<OSObject *>(nullptr), __ATOMIC_RELEASE);
+                __atomic_store_n(&refcon, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+                return kIOReturnNoResources;
+            }
             gLineAttached = true;
         }
         unmask();
@@ -640,20 +672,23 @@ public:
     }
     IOReturn unregisterInterrupt(int source) override {
         if (source != 0) return kIOReturnNoInterrupt;
-        enabled = false;
+        __atomic_store_n(&enabled, false, __ATOMIC_RELEASE);
         unmask();
-        action = nullptr; target = nullptr; refcon = nullptr;
+        irqGate.close(waitIrqDrain);
+        __atomic_store_n(&action, static_cast<IOInterruptAction>(nullptr), __ATOMIC_RELEASE);
+        __atomic_store_n(&target, static_cast<OSObject *>(nullptr), __ATOMIC_RELEASE);
+        __atomic_store_n(&refcon, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
     IOReturn enableInterrupt(int source) override {
         if (source != 0) return kIOReturnNoInterrupt;
-        enabled = true;
+        __atomic_store_n(&enabled, true, __ATOMIC_RELEASE);
         unmask();
         return kIOReturnSuccess;
     }
     IOReturn disableInterrupt(int source) override {
         if (source != 0) return kIOReturnNoInterrupt;
-        enabled = false;
+        __atomic_store_n(&enabled, false, __ATOMIC_RELEASE);
         unmask();
         return kIOReturnSuccess;
     }
@@ -764,7 +799,7 @@ static inline uint64_t readReg64LoHi(const volatile uint32_t *at) {
     const uint64_t low = at[0];
     return low | (static_cast<uint64_t>(at[1]) << 32);
 }
-static inline bool readDmaWords(uint64_t pa, uint32_t out[4]) {
+[[maybe_unused]] static inline bool readDmaWords(uint64_t pa, uint32_t out[4]) {
     if (!pa || (pa & 3u) || ((pa & 0xfffu) > 4096u - 16u)) return false;
     if (!pmap_valid_address(pa)) return false;
     const vm_offset_t kv = phystokv(pa);
@@ -792,6 +827,26 @@ struct PortWriteEntry {
 static PortWriteEntry gPortWriteLog[6];
 static uint32_t gLastIr1Event[4];
 static uint32_t gLastIr1Idx;
+struct XhciDmaSnap {
+    uint8_t haveEp0, haveEv0, haveEv2;
+    uint32_t ep0[4];
+    uint32_t ev0Idx, ev0[4];
+    uint32_t ev2Idx, ev2[4];
+    uint32_t cmdCount;
+    uint32_t cmdIdx[4];
+    uint32_t cmdEv[4][4];
+    uint8_t cmdHaveTrb[4];
+    uint32_t cmdTrb[4][4];
+};
+static XhciDmaSnap gLastDmaSnap;
+static void resetDiagSnapshots() {
+    if (!gDiagSnapLock) return;
+    IOLockLock(gDiagSnapLock);
+    gLastIr1Idx = 0u;
+    memset(gLastIr1Event, 0, sizeof gLastIr1Event);
+    memset(&gLastDmaSnap, 0, sizeof gLastDmaSnap);
+    IOLockUnlock(gDiagSnapLock);
+}
 struct XhciFailSnap {
     uint32_t count, idx, p1, p2;
     uint32_t ev[4], trb[4], trb1[4], trb2[4], slot[4], ep0[4];
@@ -814,7 +869,7 @@ static XhciFailSnap gFirstFail, gLastFail, gPreFail, gStuckEp0;
     if (readDmaWords(aligned + 16ull, snap.trb1)) snap.haveTrb1 = 1u;
     if (readDmaWords(aligned + 32ull, snap.trb2)) snap.haveTrb2 = 1u;
 }
-static bool readRingLastEvent(const volatile uint32_t *ir, uint32_t &outIdx, uint32_t outEv[4]) {
+[[maybe_unused]] static bool readRingLastEvent(const volatile uint32_t *ir, uint32_t &outIdx, uint32_t outEv[4]) {
     if (!ir) return false;
     const uint32_t erstsz = ir[2] & 0xffffu;
     if (erstsz != 1u) return false;
@@ -983,7 +1038,7 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
             anyIsoMoved = isoRes.anyMoved;
             anyIsoWork = isoRes.anyWork;
             if (isoRes.passes) __atomic_fetch_add(&gXhciDiag.isoDrains, isoRes.passes, __ATOMIC_RELAXED);
-            if (!isoRes.regsActive) return false;
+            if (!qcom_dwc3_service_secondary_should_continue(isoRes)) return false;
 #else
             secondaryIsoFilter(this, secondaryIsoSource);
             secondaryIsoAction(this, secondaryIsoSource, 0);
@@ -1017,6 +1072,70 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
         }
         if (normDelta || isoDelta) {
             __atomic_fetch_add(&gXhciDiag.secProgress, 1u, __ATOMIC_RELAXED);
+            // Publish active DMA snapshots exclusively from the controller workloop while regsStillActive() holds,
+            // so sysctl readers never dereference live xHCI DMA rings concurrently with PM or teardown.
+            XhciDmaSnap dmaSnap = {};
+            if (op) {
+                const uint64_t dcbaaBase = readReg64LoHi(op + 0x30 / 4) & ~63ull;
+                uint32_t ptrWords[4];
+                if (dcbaaBase && readDmaWords(dcbaaBase + 8u, ptrWords)) {
+                    const uint64_t devCtx = static_cast<uint64_t>(ptrWords[0]) | (static_cast<uint64_t>(ptrWords[1]) << 32);
+                    const uint32_t stride = (hcc1 & (1u << 2)) ? 64u : 32u;
+                    if (devCtx && !(devCtx & 63u) && readDmaWords(devCtx + stride, dmaSnap.ep0)) {
+                        dmaSnap.haveEp0 = 1u;
+                    }
+                }
+            }
+            const volatile uint32_t *ir0 = regs + (runtimeOffset + 0x20u) / 4;
+            if (readRingLastEvent(ir0, dmaSnap.ev0Idx, dmaSnap.ev0)) {
+                dmaSnap.haveEv0 = 1u;
+            }
+            if (isoReady && readRingLastEvent(iso, dmaSnap.ev2Idx, dmaSnap.ev2)) {
+                dmaSnap.haveEv2 = 1u;
+            }
+            const uint32_t ir0Erstsz = ir0[2] & 0xffffu;
+            if (ir0Erstsz == 1u) {
+                uint32_t seg[4];
+                if (readDmaWords(readReg64LoHi(ir0 + 4) & ~63ull, seg)) {
+                    const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
+                    const uint32_t len = seg[2] & 0xffffu;
+                    const uint64_t erdp = readReg64LoHi(ir0 + 6) & ~15ull;
+                    if (qcom_dwc3_ring_validate_single_seg(ir0Erstsz, base, len, erdp)) {
+                        const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
+                        uint32_t foundIdx[4] = {};
+                        uint32_t foundEv[4][4] = {};
+                        uint32_t foundCount = 0u;
+                        const uint32_t scanMax = len < 64u ? len : 64u;
+                        for (uint32_t step = 1u; step <= scanMax && foundCount < 4u; ++step) {
+                            const uint32_t idx = (endIdx + len - step) % len;
+                            uint32_t ev[4];
+                            if (!readDmaWords(base + 16ull * idx, ev)) continue;
+                            const uint32_t t = (ev[3] >> 10) & 63u;
+                            if (t == 0u || t == 39u) continue;
+                            foundIdx[foundCount] = idx;
+                            memcpy(foundEv[foundCount], ev, 16);
+                            ++foundCount;
+                        }
+                        dmaSnap.cmdCount = foundCount;
+                        for (uint32_t k = 0u; k < foundCount; ++k) {
+                            const uint32_t rev = foundCount - 1u - k;
+                            dmaSnap.cmdIdx[k] = foundIdx[rev];
+                            memcpy(dmaSnap.cmdEv[k], foundEv[rev], 16);
+                            const uint32_t t = (dmaSnap.cmdEv[k][3] >> 10) & 63u;
+                            if (t == 33u) {
+                                const uint64_t cpa = static_cast<uint64_t>(dmaSnap.cmdEv[k][0]) |
+                                                     (static_cast<uint64_t>(dmaSnap.cmdEv[k][1]) << 32);
+                                if (readDmaWords(cpa, dmaSnap.cmdTrb[k])) dmaSnap.cmdHaveTrb[k] = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+            if (gDiagSnapLock) {
+                IOLockLock(gDiagSnapLock);
+                gLastDmaSnap = dmaSnap;
+                IOLockUnlock(gDiagSnapLock);
+            }
             const uint32_t postNormErstsz = normDelta ? (normal[2] & 0xffffu) : 0u;
             if (postNormErstsz == 1u) {
                 const uint64_t erst = readReg64LoHi(normal + 4) & ~63ull;
@@ -1358,7 +1477,7 @@ void forceHostThread(void *seconds, wait_result_t) {
         cableChanged();
     }
 }
-void leaveRole(int role) {
+bool leaveRole(int role) {
     if (role == kRoleDevice && gController) {
         qcom_dwc3_host_tracker_set_role(&gUsbHostTracker, false);
         IOService::getResourceService()->removeProperty("AppleUSBCableType");
@@ -1366,18 +1485,26 @@ void leaveRole(int role) {
         const uint32_t before = native_usb_stats[13];
         native_usb_stats[20] = (uint32_t)gController->cable(false);
         for (unsigned i = 0; i < 200 && native_usb_stats[13] == before; ++i) IOSleep(10);
+        return true;
     } else if (role == kRoleHost && gHostNub) {
         // A removed PCI controller's path: the family stops its devices and the controller.
         __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
         closeDiag(kDiagTransitioning | kDiagHostClosed);
-        gHostNub->terminate(kIOServiceSynchronous);
+        if (!gHostNub->terminate(kIOServiceSynchronous)) {
+            IOLog("qcom-dwc3: host nub synchronous terminate failed; deferring role switch\n");
+            gDiagGate.clearFlags(kDiagTransitioning);
+            return false;
+        }
+        QcomDwc3Nub::route(nullptr);
         gHostNub->PMstop();
         gHostNub->release();
         gHostNub = nullptr; gHost = nullptr;
         gHostPortsSeen = 0; gHostHubsSeen = 0; gHostDevsSeen = 0;
-        QcomDwc3Nub::route(nullptr);
+        resetDiagSnapshots();
         gDiagGate.clearFlags(kDiagTransitioning);
+        return true;
     }
+    return true;
 }
 void waitXhciCnrClear() {
     if (!gXhciRegs.va) return;
@@ -1641,12 +1768,14 @@ void enterHost() {
     OSArray *ranges = range ? OSArray::withObjects((const OSObject **)&range, 1) : nullptr;
     OSData *zero = OSData::withBytes("\0\0\0\0", 4);
     bool done = false;
+    bool nubAttached = false;
     if (nub && nub->init() && ranges && zero) {
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
         nub->setProperty("kUSBWakeExtraCurrentLimit", 1000ULL, 32);
         if (nub->attach(IOService::getPlatform())) {
+            nubAttached = true;
             attachNubPower(nub);
             nub->registerService();
             QcomDwc3Nub::route(nub);
@@ -1680,7 +1809,17 @@ void enterHost() {
         gDiagGate.clearFlags(kDiagHostClosed);
     } else {
         __atomic_store_n(&gHostRoleActive, false, __ATOMIC_RELEASE);
-        if (nub) {QcomDwc3Nub::route(nullptr); nub->terminate(kIOServiceSynchronous); nub->PMstop(); nub->release();}
+        if (nub) {
+            QcomDwc3Nub::route(nullptr);
+            if (!nubAttached) {
+                nub->release();
+            } else if (nub->terminate(kIOServiceSynchronous)) {
+                nub->PMstop();
+                nub->release();
+            } else {
+                IOLog("qcom-dwc3: failed host nub terminate failed; retaining nub\n");
+            }
+        }
     }
 }
 void enterRole(int role) {
@@ -1733,9 +1872,10 @@ void hostStats() {
     OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);
 }
 void roleThread(void *, wait_result_t) {
+    bool hostTeardownPending = false;
     for (;;) {
         IOLockLock(gRoleLock);
-        while (gRoleWanted == gRoleApplied) {
+        while (!hostTeardownPending && gRoleWanted == gRoleApplied) {
             if (gRoleApplied != kRoleHost) IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
             else {
                 uint64_t deadline;
@@ -1749,7 +1889,12 @@ void roleThread(void *, wait_result_t) {
         const int role = gRoleWanted;
         IOLockUnlock(gRoleLock);
         if (role == kRoleHost) gDeviceStackAllowed = false;
-        leaveRole(gRoleApplied);
+        if (!leaveRole(gRoleApplied)) {
+            hostTeardownPending = true;
+            IOSleep(100);
+            continue;
+        }
+        hostTeardownPending = false;
         gRoleApplied = kRoleNone;
         enterRole(role);
         gRoleApplied = role;
@@ -1882,15 +2027,20 @@ extern "C" void qcom_dwc3_diag(bool cycle) {
     if (!mapRegion(window, kAppleWindow, 0x1000) || !gSmmu.va) return;
     const uint32_t pages = gSmmuPages, bank = gSmmuBank;
     for (uint32_t tick = 0;; ++tick) {
-        const uint32_t ltssm = window.va[0x164 / 4];
-        native_usb_stats[36] = native_usb_stats[36] | 1u << ((ltssm >> 22) & 15u);
-        native_usb_stats[37] = ltssm;
-        if (!(tick % 400)) {
-            native_usb_stats[22] = window.va[0x100 / 4]; native_usb_stats[23] = window.va[0x104 / 4]; native_usb_stats[24] = window.va[0x11c / 4];
-            native_usb_stats[25] = gSmmu.va[0x48 / 4];
-            native_usb_stats[26] = window.va[0x70c / 4]; native_usb_stats[27] = window.va[0x720 / 4]; native_usb_stats[28] = window.va[0x40c / 4];
-            native_usb_stats[29] = window.va[0x80c / 4]; native_usb_stats[30] = gSmmu.va[(pages + bank) * 1024 + 0x58 / 4]; native_usb_stats[31] = window.va[0x408 / 4];
-            native_usb_stats[38] = window.va[0x2c0 / 4];
+        {
+            DiagReaderGuard diagGuard;
+            if (diagGuard.coreReadable && !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE)) {
+                const uint32_t ltssm = window.va[0x164 / 4];
+                native_usb_stats[36] = native_usb_stats[36] | 1u << ((ltssm >> 22) & 15u);
+                native_usb_stats[37] = ltssm;
+                if (!(tick % 400)) {
+                    native_usb_stats[22] = window.va[0x100 / 4]; native_usb_stats[23] = window.va[0x104 / 4]; native_usb_stats[24] = window.va[0x11c / 4];
+                    native_usb_stats[25] = gSmmu.va[0x48 / 4];
+                    native_usb_stats[26] = window.va[0x70c / 4]; native_usb_stats[27] = window.va[0x720 / 4]; native_usb_stats[28] = window.va[0x40c / 4];
+                    native_usb_stats[29] = window.va[0x80c / 4]; native_usb_stats[30] = gSmmu.va[(pages + bank) * 1024 + 0x58 / 4]; native_usb_stats[31] = window.va[0x408 / 4];
+                    native_usb_stats[38] = window.va[0x2c0 / 4];
+                }
+            }
         }
         if (cycle && tick == 16000) {wantRole(kRoleNone); native_usb_stats[39] = 1;}
         if (cycle && tick == 18000) {wantRole(kRoleDevice); native_usb_stats[39] = 2;}
@@ -1946,7 +2096,7 @@ extern "C" void qcom_dwc3_publish(void) {
         stage(11);
         gController = controller;
         gDeviceNub = nub;
-        gActiveNub = nub;
+        QcomDwc3Nub::route(nub);
         // The core stays in the device role until a role asks otherwise: the controller's reset set it.
         thread_t thread = nullptr;
         // usb-host=<seconds>: the host role that long after this point, whatever is on the cable, to bring the controller up with nothing
@@ -2092,31 +2242,27 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
                 }
                 append("\n");
             }
-            const uint64_t dcbaaBase = dcbaap & ~63ull;
-            uint32_t ptrWords[4];
-            if (dcbaaBase && readDmaWords(dcbaaBase + 8u, ptrWords)) {
-                const uint64_t devCtx = static_cast<uint64_t>(ptrWords[0]) | (static_cast<uint64_t>(ptrWords[1]) << 32);
-                const uint32_t stride = (hcc1 & (1u << 2)) ? 64u : 32u;
-                uint32_t ep0[4];
-                if (devCtx && !(devCtx & 63u) && readDmaWords(devCtx + stride, ep0)) {
-                    const uint64_t deq = (static_cast<uint64_t>(ep0[2]) & ~15ull) | (static_cast<uint64_t>(ep0[3]) << 32);
-                    append("ep0: st=%u type=%u mps=%u cerr=%u deq=%llx\n",
-                           ep0[0] & 7u, (ep0[1] >> 3) & 7u, ep0[1] >> 16, (ep0[1] >> 1) & 3u, (unsigned long long)deq);
-                }
-            }
         }
         uint32_t lastIr1Idx = 0u;
         uint32_t lastIr1Ev[4] = {};
+        XhciDmaSnap dmaSnap = {};
         XhciFailSnap preFail = {}, firstFail = {}, lastFail = {}, stuckEp0 = {};
         if (gDiagSnapLock) {
             IOLockLock(gDiagSnapLock);
             lastIr1Idx = gLastIr1Idx;
             memcpy(lastIr1Ev, gLastIr1Event, sizeof lastIr1Ev);
+            dmaSnap = gLastDmaSnap;
             preFail = gPreFail;
             firstFail = gFirstFail;
             lastFail = gLastFail;
             stuckEp0 = gStuckEp0;
             IOLockUnlock(gDiagSnapLock);
+        }
+        if (dmaSnap.haveEp0) {
+            const uint64_t deq = (static_cast<uint64_t>(dmaSnap.ep0[2]) & ~15ull) | (static_cast<uint64_t>(dmaSnap.ep0[3]) << 32);
+            append("ep0: st=%u type=%u mps=%u cerr=%u deq=%llx\n",
+                   dmaSnap.ep0[0] & 7u, (dmaSnap.ep0[1] >> 3) & 7u, dmaSnap.ep0[1] >> 16, (dmaSnap.ep0[1] >> 1) & 3u,
+                   (unsigned long long)deq);
         }
         append("ev1: idx=%u type=%u slot=%u ep=%u cc=%u len=%u w=%x/%x/%x/%x\n",
                lastIr1Idx, (lastIr1Ev[3] >> 10) & 63u, lastIr1Ev[3] >> 24,
@@ -2137,66 +2283,26 @@ extern "C" size_t qcom_dwc3_format_diag(char *out, size_t cap) {
         appendFail("ff1", firstFail);
         if (lastFail.count > 1u) appendFail("lf1", lastFail);
         appendFail("st1", stuckEp0);
+        if (dmaSnap.haveEv0) {
+            append("ev0: idx=%u type=%u slot=%u cc=%u w=%x/%x/%x/%x\n",
+                   dmaSnap.ev0Idx, (dmaSnap.ev0[3] >> 10) & 63u, dmaSnap.ev0[3] >> 24, dmaSnap.ev0[2] >> 24,
+                   dmaSnap.ev0[0], dmaSnap.ev0[1], dmaSnap.ev0[2], dmaSnap.ev0[3]);
+        }
+        if (dmaSnap.haveEv2) {
+            append("ev2: idx=%u type=%u slot=%u ep=%u cc=%u len=%u w=%x/%x/%x/%x\n",
+                   dmaSnap.ev2Idx, (dmaSnap.ev2[3] >> 10) & 63u, dmaSnap.ev2[3] >> 24,
+                   (dmaSnap.ev2[3] >> 16) & 31u, dmaSnap.ev2[2] >> 24, dmaSnap.ev2[2] & 0xffffffu,
+                   dmaSnap.ev2[0], dmaSnap.ev2[1], dmaSnap.ev2[2], dmaSnap.ev2[3]);
+        }
+        for (uint32_t k = 0u; k < dmaSnap.cmdCount && k < 4u; ++k) {
+            const uint32_t *ev = dmaSnap.cmdEv[k];
+            const uint32_t *ctrb = dmaSnap.cmdTrb[k];
+            append("c%u: i=%u t=%u s=%u cc=%u ev=%x/%x/%x/%x cmd=%u:%x/%x/%x/%x\n",
+                   k, dmaSnap.cmdIdx[k], (ev[3] >> 10) & 63u, ev[3] >> 24, ev[2] >> 24,
+                   ev[0], ev[1], ev[2], ev[3],
+                   dmaSnap.cmdHaveTrb[k], ctrb[0], ctrb[1], ctrb[2], ctrb[3]);
+        }
         if (rtsoff >= 0x20u && rtsoff <= 0x8000u - 0x80u) {
-            const volatile uint32_t *ir0 = gXhciRegs.va + (rtsoff + 0x20u) / 4;
-            uint32_t ev0Idx = 0, ev0[4] = {};
-            if (readRingLastEvent(ir0, ev0Idx, ev0)) {
-                append("ev0: idx=%u type=%u slot=%u cc=%u w=%x/%x/%x/%x\n",
-                       ev0Idx, (ev0[3] >> 10) & 63u, ev0[3] >> 24, ev0[2] >> 24,
-                       ev0[0], ev0[1], ev0[2], ev0[3]);
-            }
-            if (maxIntrs > 2u) {
-                const volatile uint32_t *ir2 = gXhciRegs.va + (rtsoff + 0x60u) / 4;
-                uint32_t ev2Idx = 0, ev2[4] = {};
-                if (readRingLastEvent(ir2, ev2Idx, ev2)) {
-                    append("ev2: idx=%u type=%u slot=%u ep=%u cc=%u len=%u w=%x/%x/%x/%x\n",
-                           ev2Idx, (ev2[3] >> 10) & 63u, ev2[3] >> 24,
-                           (ev2[3] >> 16) & 31u, ev2[2] >> 24, ev2[2] & 0xffffffu,
-                           ev2[0], ev2[1], ev2[2], ev2[3]);
-                }
-            }
-            const uint32_t ir0Erstsz = ir0[2] & 0xffffu;
-            if (ir0Erstsz == 1u) {
-                uint32_t seg[4];
-                if (readDmaWords(readReg64LoHi(ir0 + 4) & ~63ull, seg)) {
-                    const uint64_t base = static_cast<uint64_t>(seg[0]) | (static_cast<uint64_t>(seg[1]) << 32);
-                    const uint32_t len = seg[2] & 0xffffu;
-                    const uint64_t erdp = readReg64LoHi(ir0 + 6) & ~15ull;
-                    if (qcom_dwc3_ring_validate_single_seg(ir0Erstsz, base, len, erdp)) {
-                        const uint32_t endIdx = static_cast<uint32_t>((erdp - base) / 16u);
-                        uint32_t foundIdx[4] = {};
-                        uint32_t foundEv[4][4] = {};
-                        uint32_t foundCount = 0u;
-                        const uint32_t scanMax = len < 64u ? len : 64u;
-                        for (uint32_t step = 1u; step <= scanMax && foundCount < 4u; ++step) {
-                            const uint32_t idx = (endIdx + len - step) % len;
-                            uint32_t ev[4];
-                            if (!readDmaWords(base + 16ull * idx, ev)) continue;
-                            const uint32_t t = (ev[3] >> 10) & 63u;
-                            if (t == 0u || t == 39u) continue;  // skip empty slots & MFINDEX Wrap events
-                            foundIdx[foundCount] = idx;
-                            memcpy(foundEv[foundCount], ev, 16);
-                            ++foundCount;
-                        }
-                        for (uint32_t k = 0; k < foundCount; ++k) {
-                            const uint32_t rev = foundCount - 1u - k;
-                            const uint32_t idx = foundIdx[rev];
-                            const uint32_t *ev = foundEv[rev];
-                            uint32_t ctrb[4] = {};
-                            const uint32_t t = (ev[3] >> 10) & 63u;
-                            uint8_t haveC = 0u;
-                            if (t == 33u) {
-                                const uint64_t cpa = static_cast<uint64_t>(ev[0]) | (static_cast<uint64_t>(ev[1]) << 32);
-                                if (readDmaWords(cpa, ctrb)) haveC = 1u;
-                            }
-                            append("c%u: i=%u t=%u s=%u cc=%u ev=%x/%x/%x/%x cmd=%u:%x/%x/%x/%x\n",
-                                   k, idx, t, ev[3] >> 24, ev[2] >> 24,
-                                   ev[0], ev[1], ev[2], ev[3],
-                                   haveC, ctrb[0], ctrb[1], ctrb[2], ctrb[3]);
-                        }
-                    }
-                }
-            }
             for (unsigned i = 0; i < 3 && i < maxIntrs; ++i) {
                 const uint32_t off = rtsoff + 0x20u + i * 0x20u;
                 if (off + 0x20u > 0x8000u) break;

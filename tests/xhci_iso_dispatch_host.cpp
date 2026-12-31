@@ -640,6 +640,67 @@ void testDiagGateLifecycleAndConcurrency() {
     assert(gate.state == QcomDwc3DiagGate::kReaderMask);
 }
 
+void testIrqGateAndServiceContinueContract() {
+    // Verify serviceSecondaryInterrupts short-circuit predicate (P1-01):
+    // must abort remaining controller accesses on either !regsActive OR controllerUnavailable.
+    QcomDwc3IsoDrainResult okRes = {false, false, true, false, 0u, kRingBase};
+    QcomDwc3IsoDrainResult unavailRes = {false, false, true, true, 0u, kRingBase};
+    QcomDwc3IsoDrainResult inactiveRes = {false, false, false, false, 0u, kRingBase};
+    assert(qcom_dwc3_service_secondary_should_continue(okRes));
+    assert(!qcom_dwc3_service_secondary_should_continue(unavailRes));
+    assert(!qcom_dwc3_service_secondary_should_continue(inactiveRes));
+
+    // Verify QcomDwc3IrqGate starts closed, admits when open, blocks close() until in-flight ISR exits,
+    // rejects new IRQs while closed, and saturates safely (P0-03).
+    QcomDwc3IrqGate gate;
+    assert(gate.isClosed());
+    {
+        QcomDwc3IrqGate::EnterGuard closedGuard(gate);
+        assert(!closedGuard.entered);
+    }
+    gate.open();
+    assert(!gate.isClosed());
+    {
+        QcomDwc3IrqGate::EnterGuard okGuard(gate);
+        assert(okGuard.entered);
+    }
+    assert((gate.state & QcomDwc3IrqGate::kInFlightMask) == 0u);
+
+    std::atomic<bool> isrEntered{false};
+    std::atomic<bool> allowIsrExit{false};
+    std::atomic<bool> closeDone{false};
+    std::thread isrThread([&]() {
+        QcomDwc3IrqGate::EnterGuard g(gate);
+        assert(g.entered);
+        isrEntered.store(true, std::memory_order_release);
+        assert(waitWithTimeoutMs([&]() { return allowIsrExit.load(std::memory_order_acquire); }));
+    });
+    assert(waitWithTimeoutMs([&]() { return isrEntered.load(std::memory_order_acquire); }));
+    std::thread closerThread([&]() {
+        gate.close([]() { std::this_thread::yield(); });
+        closeDone.store(true, std::memory_order_release);
+    });
+    assert(waitWithTimeoutMs([&]() { return gate.isClosed(); }));
+    assert(!closeDone.load(std::memory_order_acquire));
+    {
+        QcomDwc3IrqGate::EnterGuard rejected(gate);
+        assert(!rejected.entered);
+    }
+    allowIsrExit.store(true, std::memory_order_release);
+    isrThread.join();
+    closerThread.join();
+    assert(closeDone.load(std::memory_order_acquire));
+    assert(gate.isClosed() && (gate.state & QcomDwc3IrqGate::kInFlightMask) == 0u);
+
+    gate.open();
+    gate.state = QcomDwc3IrqGate::kInFlightMask;
+    {
+        QcomDwc3IrqGate::EnterGuard saturated(gate);
+        assert(!saturated.entered);
+    }
+    assert(gate.state == QcomDwc3IrqGate::kInFlightMask);
+}
+
 }  // namespace
 
 int main() {
@@ -650,6 +711,7 @@ int main() {
     testIsoDrainTeardownAbortsBeforeMmio();
     testRingValidationAndIr1ScanWindow();
     testDiagGateLifecycleAndConcurrency();
-    printf("PASS: xhci_iso_dispatch_host (all 7 test suites)\n");
+    testIrqGateAndServiceContinueContract();
+    printf("PASS: xhci_iso_dispatch_host (all 8 test suites)\n");
     return 0;
 }
